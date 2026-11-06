@@ -1,4 +1,4 @@
-"""KDFS Go 1.27 Core 분석기 진입점. 하위 명령은 `--help`로 본다.
+"""KKUDROK Go 1.27 Core 분석기 진입점. 하위 명령은 `--help`로 본다.
 
     python analysis/go127_pipeline/core_flow/kkudrok_go.py run --core <target.core> --manifest <manifest.json> --out evidence.json
 """

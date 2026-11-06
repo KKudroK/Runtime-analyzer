@@ -15,7 +15,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from kdfs_runtime_reader.core import CoreImage
+from kkudrok_runtime_reader.core import CoreImage
 
 
 @dataclass(frozen=True)
@@ -220,7 +220,7 @@ def index_process_links(manifest_path: Path, *, parent_core: str | None = None,
                              "cmd_pid_in_target_namespace": cmd_child_pid,
                              "host_child_candidates": [row["host_pid"] for row in children],
                              "reason": "no unique child Core with matching NSpid and parent edge"}
-    return {"schema": "kdfs-go127-process-links/1", "manifest": str(manifest_path),
+    return {"schema": "kkudrok-go127-process-links/1", "manifest": str(manifest_path),
             "atomicity": manifest.get("atomicity"), "processes": records,
             "parent_edges": edges, "exec_cmd_child_match": cmd_match,
             "limits": ["Parent edge comes from stored NT_PRSTATUS, not execution history.",

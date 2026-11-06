@@ -1,14 +1,14 @@
 """kkudrok_go.py 결과 JSON을 터미널에서 눈으로 보는 도구 (읽기 전용).
 
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py summary    evidence.json
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py strings    evidence.json --grep "P4-VICTIM|LAB RANSOM"
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py types      evidence.json --grep "main\\."
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py globals    evidence.json
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py goroutines evidence.json
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py threads    evidence.json
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py calls      evidence.json --caller "^main\\."
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py object     objects.json
-  python analysis/go127_pipeline/analyst_tools/kdfs_view.py aes        aes.json
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py summary    evidence.json
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py strings    evidence.json --grep "P4-VICTIM|LAB RANSOM"
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py types      evidence.json --grep "main\\."
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py globals    evidence.json
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py goroutines evidence.json
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py threads    evidence.json
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py calls      evidence.json --caller "^main\\."
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py object     objects.json
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py aes        aes.json
 
 Core는 열지 않는다. 분석기가 만든 JSON만 읽는다.
 """

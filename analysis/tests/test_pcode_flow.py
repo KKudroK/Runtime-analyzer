@@ -9,7 +9,6 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deps"))
 from go127_pipeline.ghidra_support.ghidra_pcode import (  # noqa: E402
     attach_stopped_thread_registers, link_pcode)
 
@@ -41,7 +40,7 @@ class PcodeBoundaryTests(unittest.TestCase):
                 {"id": "100a:1", "pc": 0x100a, "op": "CALL",
                  "output": None, "inputs": [{"def": None}]},
             ]
-            export = {"schema": "kdfs-ghidra-pcode/1", "module_sha256": digest,
+            export = {"schema": "kkudrok-ghidra-pcode/1", "module_sha256": digest,
                       "module_base_va": 0x1000,
                       "functions": [{"entry_va": 0x1000,
                                      "status": "ok", "ops": ops}]}
@@ -96,7 +95,7 @@ class PcodeBoundaryTests(unittest.TestCase):
                 {"id": "e", "pc": 0x1030, "op": "CALL",
                  "inputs": [{"def": None}, {"def": "d"}], "output": None},
             ]
-            export = {"schema": "kdfs-ghidra-pcode/1",
+            export = {"schema": "kkudrok-ghidra-pcode/1",
                       "module_sha256": digest, "module_base_va": 0x1000,
                       "functions": [{"entry_va": 0x1000,
                                      "status": "ok", "ops": ops}]}

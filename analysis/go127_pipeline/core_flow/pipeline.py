@@ -22,7 +22,7 @@ import struct
 import time
 from time import perf_counter
 
-from kdfs_runtime_reader.core import CoreImage
+from kkudrok_runtime_reader.core import CoreImage
 
 from .. import SCHEMA
 from ..analyst_tools.aes_schedule import check_aes256_key_copies
@@ -236,7 +236,7 @@ def run_stack(core_path: Path, manifest_path: Path) -> dict:
         profile = check_profile(probe, recovery)
         goroutines = index_goroutines(core, recovery, profile)
         result = index_parked_stack_slices(core, goroutines)
-    return {"schema": "kdfs-go127-stack-slice-candidates/2",
+    return {"schema": "kkudrok-go127-stack-slice-candidates/2",
             "input": {"core": str(context.core_path),
                       "core_sha256": context.core_sha256,
                       "manifest": str(context.manifest_path)},
@@ -315,7 +315,7 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
             for obj in objects if obj.get("status") == "decoded_bytes"
         ]
         return {
-            "schema": "kdfs-go127-manual-type-hypothesis/1",
+            "schema": "kkudrok-go127-manual-type-hypothesis/1",
             "status": status,
             "input": {"core": str(context.core_path),
                       "core_sha256": context.core_sha256,
@@ -376,7 +376,7 @@ def run_aes(core_path: Path, manifest_path: Path, key: bytes) -> dict:
     context = open_capture(core_path, manifest_path)
     with CoreImage(context.core_path) as core:
         result = check_aes256_key_copies(core, key)
-    return {"schema": "kdfs-go127-aes-key-crosscheck/1",
+    return {"schema": "kkudrok-go127-aes-key-crosscheck/1",
             "input": {"core": str(context.core_path),
                       "core_sha256": context.core_sha256,
                       "manifest": str(context.manifest_path)},

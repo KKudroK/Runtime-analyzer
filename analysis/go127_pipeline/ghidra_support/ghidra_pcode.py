@@ -21,8 +21,8 @@ from capstone.x86 import X86_OP_IMM, X86_REG_RAX
 
 
 SCRIPT = Path(__file__).with_name("ghidra") / "GoPcodeExport.java"
-SCHEMA = "kdfs-ghidra-pcode/1"
-CACHE_SCHEMA = "kdfs-ghidra-pcode-cache/1"
+SCHEMA = "kkudrok-ghidra-pcode/1"
+CACHE_SCHEMA = "kkudrok-ghidra-pcode-cache/1"
 PROCESSOR = "x86:LE:64:default"
 RUN_OPTIONS = {"loader": "BinaryLoader", "processor": PROCESSOR,
                "auto_analysis": False, "post_script": SCRIPT.name}
@@ -195,7 +195,7 @@ def run_ghidra(request: dict, headless: Path, output_dir: Path,
         if cache_file.exists():
             cache_file.unlink()  # 실패 후 예전 캐시 키가 남지 않도록 한다.
         command = [
-            str(headless), str(project_dir), f"KDFSGoCore{ordinal}",
+            str(headless), str(project_dir), f"KKUDROKGoCore{ordinal}",
             "-import", str(code_file),
             "-loader", "BinaryLoader",
             # BinaryLoader의 baseAddr는 0x 접두어 없는 16진수다.
@@ -406,7 +406,7 @@ def _go_abi_ax_bridge(ops: list[dict], module: dict,
 def _read_export(path: Path, module: dict) -> dict:
     """오래되거나 다른 모듈에서 나온 내보내기 결과의 혼입을 막는다."""
     export = json.loads(path.read_text(encoding="utf-8"))
-    if export.get("schema") != "kdfs-ghidra-pcode/1":
+    if export.get("schema") != "kkudrok-ghidra-pcode/1":
         raise ValueError("unsupported Ghidra export schema")
     if export.get("module_sha256") != module["sha256"]:
         raise ValueError("Ghidra export does not match this Core code SHA256")

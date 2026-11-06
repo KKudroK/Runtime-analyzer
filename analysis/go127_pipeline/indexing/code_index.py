@@ -174,7 +174,7 @@ def make_ghidra_bundle(core, modules: list[dict], functions: list[dict],
                  "name": f["name"], "source_file": f.get("file")}
                 for f in selected],
         })
-    request = {"schema": "kdfs-ghidra-request/1", "modules": bundles,
+    request = {"schema": "kkudrok-ghidra-request/1", "modules": bundles,
                "meaning": "raw code from Core; function ends are ftab upper bounds"}
     (folder / "ghidra_request.json").write_text(
         json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -184,8 +184,7 @@ def make_ghidra_bundle(core, modules: list[dict], functions: list[dict],
 def render_app_disassembly(core, result, out_dir):
     """`main.*` 함수의 저장된 바이트를 .bin/.asm으로 꺼낸다 (`code` 하위 명령).
 
-    이전 recover_code.py의 출력 형식을 그대로 유지한다. 원본 실행파일과의
-    대조는 fixtures/code_recovery/의 사후 평가 스크립트가 따로 한다.
+    출력된 바이트의 원본 실행파일 대조는 별도 사후 평가에서 수행한다.
     """
     app_dir = out_dir / "app_code"
     app_dir.mkdir(parents=True, exist_ok=True)

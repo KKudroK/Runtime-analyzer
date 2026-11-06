@@ -226,7 +226,7 @@ public class GoPcodeExport extends GhidraScript {
         }
         try (BufferedWriter out = Files.newBufferedWriter(
                 outputFile, StandardCharsets.UTF_8)) {
-            out.write("{\"schema\":\"kdfs-ghidra-pcode/1\",\"module_sha256\":");
+            out.write("{\"schema\":\"kkudrok-ghidra-pcode/1\",\"module_sha256\":");
             out.write(quote(sha));
             out.write(",\"module_base_va\":");
             out.write(Long.toUnsignedString(

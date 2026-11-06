@@ -4,7 +4,7 @@ PodDump가 수집한 **Go 프로세스의 ELF Core와 같은 수집의 manifest*
 
 ## 실행
 
-Python 3.10 이상이 필요하다. 저장소 루트의 PowerShell에서 실행한다.
+Python 3.10 이상이 필요하다. 저장소 루트의 PowerShell에서 실행한다. Capstone은 `requirements.txt`에서 설치한다.
 
 ```powershell
 py -3.10 -m pip install -r requirements.txt
@@ -12,7 +12,7 @@ $tool = 'analysis/go127_pipeline/core_flow/kkudrok_go.py'
 $core = 'C:/path/to/target.core'
 $manifest = 'C:/path/to/manifest.json'
 py -3.10 $tool run --core $core --manifest $manifest --out out/evidence.json
-py -3.10 analysis/go127_pipeline/analyst_tools/kdfs_view.py summary out/evidence.json
+py -3.10 analysis/go127_pipeline/analyst_tools/kkudrok_view.py summary out/evidence.json
 ```
 
 수동 분석 또는 부분 실행 명령은 `py -3.10 $tool --help`로 볼 수 있다. 예를 들어 검증된 전역 슬롯과 **분석자가 지정한 타입 가설**로 구조체를 읽는다.
@@ -31,9 +31,10 @@ py -3.10 $tool objects --core $core --manifest $manifest --root-slot 0x5BD3C0 --
 | `analysis/go127_pipeline/indexing/` | 코드 CALL/JMP, 타입, 문자열 후보, 전역 포인터, goroutine 색인 |
 | `analysis/go127_pipeline/analyst_tools/` | 수동 타입 가설 기반 객체 해독, 알려진 AES 키 대조, JSON 뷰어 |
 | `analysis/go127_pipeline/ghidra_support/` | 선택적 Ghidra 실행과 P-code 내보내기 스크립트 |
-| `src/kdfs_runtime_reader/core.py` | ELF Core 주소를 저장 바이트와 파일 오프셋으로 연결하는 공용 판독기 |
-| `analysis/tests/`, `fixtures/` | 단위 테스트와 통제된 실험 자료 |
-| `collector/PodDump/`, `deps/` | PodDump 소스 스냅샷과 선택적 로컬 의존성 |
+| `src/kkudrok_runtime_reader/core.py` | ELF Core 주소를 저장 바이트와 파일 오프셋으로 연결하는 공용 판독기 |
+| `analysis/tests/` | 분석기 단위 테스트 |
+| `requirements.txt` | Python 의존성 |
+| `LICENSE` | 원래 코드의 저작권 고지와 사용 허가 |
 
 ## 처리 흐름
 
@@ -50,4 +51,4 @@ Core + manifest
 
 현재 **Linux/amd64 Go 1.27.3, GOAMD64=v1, CGO_ENABLED=0**의 런타임 내부 레이아웃을 Core로 검증했다. 1.27.0~1.27.3은 메타데이터 레이아웃 후보군이며 각 Core의 구조 검증을 통과해야 한다. 전역 타입 자동 귀속, 힙 할당 상태, 프레임 지역값·반환값 흐름, LiME 대조는 아직 구현되지 않았다. 미구현 단계는 결과에 `partial` 또는 개별 상태로 기록한다.
 
-테스트: `py -3.10 -m unittest discover -s analysis/tests -p 'test_*.py'`. 파일별 상세 역할은 [SOURCE_INVENTORY.md](SOURCE_INVENTORY.md)에 있다.
+테스트: `py -3.10 -m unittest discover -s analysis/tests -p 'test_*.py'`.
