@@ -1,0 +1,174 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kdfs-go127-scenarios
+  labels:
+    app.kubernetes.io/part-of: kdfs-go127-scenarios
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-decrypt
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: decrypt}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_scenarios"]
+      env: [{name: SCENARIO, value: decrypt}]
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-flow
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: flow}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_scenarios"]
+      env: [{name: SCENARIO, value: flow}]
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-command
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: command}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_scenarios"]
+      env: [{name: SCENARIO, value: command}]
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-net-seed
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: network, role: seed}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_scenarios"]
+      env: [{name: SCENARIO, value: receiver}]
+      ports: [{containerPort: 18081, name: canary}]
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: go127-net-seed
+  namespace: kdfs-go127-scenarios
+spec:
+  selector: {app: go127-memory-lab, scenario: network, role: seed}
+  ports: [{port: 18081, targetPort: 18081, protocol: TCP}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-net-peer
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: network, role: peer}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_scenarios"]
+      env:
+        - {name: SCENARIO, value: sender}
+        - {name: SEED_ADDR, value: "go127-net-seed.kdfs-go127-scenarios.svc.cluster.local:18081"}
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-net-decoy
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: network, role: decoy}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_scenarios"]
+      env: [{name: SCENARIO, value: decoy}]
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory

@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+target/
+*.core
+*_ghidra/
+*_ghidra_run/
+analysis-output/
+out/
+captures/
+*.lime
+*.vmem
+.env
+.env.*
+!.env.example

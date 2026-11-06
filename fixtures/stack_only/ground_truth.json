@@ -1,0 +1,11 @@
+{
+  "schema": "kdfs-go127-stack-only-ground-truth/1",
+  "use": "Post-hoc evaluation only; never an analyzer input or a Pod mount",
+  "go_version": "go1.27.3",
+  "expected_payload_utf8": "STACK-ONLY-ROOT-KDFS-20261104",
+  "expected_payload_length": 29,
+  "expected_payload_sha256": "b4f1448ca3befaa4d1540dbbc29629e96b4ea1d7e7aafbb1c115d028c3df14da",
+  "expected_root": "blocked main.holdPayload goroutine argument/frame",
+  "application_globals_holding_payload": 0,
+  "interpretation_limit": "The byte array may reside in Go heap storage; only its application root is intended to be goroutine stack, not a named application global."
+}

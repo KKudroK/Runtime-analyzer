@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kdfs-go127-scenarios
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: go127-runtime-key
+  namespace: kdfs-go127-scenarios
+type: Opaque
+stringData:
+  key_hex: 3b891633af4480a137d6a975af1fe1577ccdd0967b46a3347b5c85f1a5d28729
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-runtime-key
+  namespace: kdfs-go127-scenarios
+  labels: {app: go127-memory-lab, scenario: runtime-key}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: target
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_runtime_key"]
+      env:
+        - name: RUNTIME_KEY_HEX
+          valueFrom:
+            secretKeyRef: {name: go127-runtime-key, key: key_hex}
+      resources:
+        requests: {cpu: 25m, memory: 64Mi}
+        limits: {memory: 256Mi}
+      volumeMounts: [{name: binary, mountPath: /experiment, readOnly: true}]
+  volumes:
+    - name: binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_scenarios_20261103/bin
+        type: Directory

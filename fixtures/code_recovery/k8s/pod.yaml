@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kdfs-go127-code-lab
+  labels:
+    app.kubernetes.io/part-of: kdfs-go127-code-lab
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: go127-code-target
+  namespace: kdfs-go127-code-lab
+  labels:
+    app.kubernetes.io/name: go127-code-target
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 3
+  automountServiceAccountToken: false
+  containers:
+    - name: app
+      image: docker.io/library/testforcollect-workload:local
+      imagePullPolicy: Never
+      command: ["/experiment/go127_case"]
+      resources:
+        requests:
+          cpu: 25m
+          memory: 64Mi
+        limits:
+          memory: 256Mi
+      volumeMounts:
+        - name: experiment-binary
+          mountPath: /experiment
+          readOnly: true
+  volumes:
+    - name: experiment-binary
+      hostPath:
+        path: /mnt/c/Users/kar72/Desktop/Project/experiments/go127_core_reconstruction_20261031/bin
+        type: Directory
