@@ -5,7 +5,7 @@
     python analysis/go127_pipeline/core_flow/kkudrok_go.py goroutines --core C --manifest M --out goroutines.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py stack      --core C --manifest M --out stack.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py objects    --core C --manifest M --root-slot 0x.. --pointer-type '*main.T' --out obj.json
-    python analysis/go127_pipeline/core_flow/kkudrok_go.py links      --manifest M [--object-report obj.json] --out links.json
+    python analysis/go127_pipeline/core_flow/kkudrok_go.py links      --manifest M --out links.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py aes-key    --core C --manifest M --key-hex HEX --out aes.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py code       --core C --manifest M --out-dir DIR
 
@@ -349,28 +349,6 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
         }
 
 
-def _decoded_cmd_pid(object_report_path: Path, manifest_path: Path) -> tuple[str, int]:
-    """Bind an exec.Cmd PID to the exact manifest used to decode that object."""
-    report = json.loads(object_report_path.read_text(encoding="utf-8"))
-    expected_hash = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-    if report.get("input", {}).get("manifest_sha256") != expected_hash:
-        raise ValueError("object report belongs to a different manifest")
-    if report.get("status") != "typed_bytes_decoded":
-        raise ValueError("object report has no decoded typed object")
-    candidates = [view["pid_in_target_namespace"]
-                  for item in report.get("resource_views", [])
-                  for view in item.get("views", [])
-                  if view.get("kind") == "exec_cmd_child_pid" and
-                  view.get("status") == "decoded" and
-                  isinstance(view.get("pid_in_target_namespace"), int)]
-    if len(candidates) != 1:
-        raise ValueError("expected exactly one decoded exec.Cmd.Process.Pid")
-    core = report.get("input", {}).get("core")
-    if not isinstance(core, str) or not core:
-        raise ValueError("object report has no parent Core path")
-    return Path(core).name, candidates[0]
-
-
 def run_aes(core_path: Path, manifest_path: Path, key: bytes) -> dict:
     """이미 아는 AES-256 키의 원시 바이트와 확장 키 일치 교차 확인."""
     context = open_capture(core_path, manifest_path)
@@ -474,11 +452,6 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("links", help="같은 manifest 안 프로세스의 부모 자식 관계")
     p.add_argument("--manifest", type=Path, required=True)
-    p.add_argument("--parent-core", help="exec.Cmd를 가진 Core 파일 이름")
-    p.add_argument("--cmd-child-pid", type=int,
-                   help="해독한 exec.Cmd.Process.Pid (대상 네임스페이스 값)")
-    p.add_argument("--object-report", type=Path,
-                   help="objects 결과 JSON; 검증된 Cmd PID를 꺼낸다")
     p.add_argument("--out", type=Path, required=True)
 
     p = sub.add_parser("aes-key", help="이미 아는 AES-256 키 교차 확인 (자동 발견 아님)")
@@ -539,18 +512,9 @@ def main(argv: list[str] | None = None) -> int:
                           "elapsed_ms": result["elapsed_ms"]}, ensure_ascii=False))
         return 0
     if args.command == "links":
-        if args.object_report and (args.parent_core or args.cmd_child_pid is not None):
-            parser.error("--object-report cannot be combined with direct PID arguments")
-        if (args.parent_core is None) != (args.cmd_child_pid is None):
-            parser.error("--parent-core and --cmd-child-pid must be supplied together")
-        parent_core, child_pid = args.parent_core, args.cmd_child_pid
-        if args.object_report:
-            parent_core, child_pid = _decoded_cmd_pid(args.object_report, args.manifest)
-        report = index_process_links(args.manifest, parent_core=parent_core,
-                                     cmd_child_pid=child_pid)
+        report = index_process_links(args.manifest)
         _write(args.out, report)
-        print(json.dumps({"parent_edges": len(report["parent_edges"]),
-                          "cmd_match": report["exec_cmd_child_match"]["status"]},
+        print(json.dumps({"parent_edges": len(report["parent_edges"])},
                          ensure_ascii=False))
         return 0
     if args.command == "aes-key":

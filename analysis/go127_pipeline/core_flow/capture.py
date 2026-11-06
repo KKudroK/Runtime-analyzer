@@ -5,8 +5,7 @@
 1. open_capture: Core 파일명과 manifest의 단일 프로세스 항목을 1:1로 묶는다.
    Core에 없는 페이지를 0으로 메워 읽거나, Pod 전체를 한 시점으로 보지 않는다.
 2. index_process_links: 같은 manifest의 모든 Core에서 NT_PRSTATUS PID/PPID를
-   읽어 부모 자식 관계를 만든다. exec.Cmd의 PID는 대상 PID 네임스페이스 값이라
-   수집기가 NSpid를 기록했을 때만 host PID로 결합한다. 시각은 프로세스별이다.
+   읽어 부모 자식 관계를 만든다. 시각은 프로세스별이다.
 """
 from __future__ import annotations
 
@@ -83,14 +82,6 @@ def _host_pid(identity: dict) -> int | None:
     return value if isinstance(value, int) and value > 0 else None
 
 
-def _nspid(identity: dict) -> list[int] | None:
-    value = identity.get("nspid")
-    if (isinstance(value, list) and value and
-            all(isinstance(pid, int) and pid > 0 for pid in value)):
-        return value
-    return None
-
-
 def _process_note(core: CoreImage, host_pid: int) -> dict:
     """Use the leader's note; conflicting thread parent IDs fail closed."""
     threads = [row for row in core.threads if isinstance(row.get("tid"), int)]
@@ -112,12 +103,9 @@ def _process_note(core: CoreImage, host_pid: int) -> dict:
             "evidence": leader.get("pid_ppid_evidence") or leader.get("evidence")}
 
 
-def index_process_links(manifest_path: Path, *, parent_core: str | None = None,
-                        cmd_child_pid: int | None = None) -> dict:
+def index_process_links(manifest_path: Path) -> dict:
     """Read complete Core files named in *one* manifest and return cautious edges.
 
-    `cmd_child_pid` is a separately decoded exec.Cmd.Process.Pid and is not
-    used to infer a host PID unless NSpid supplies the namespace mapping.
     Snapshot intervals belong to individual processes; an edge is a relation
     observed across those intervals, not an atomic Pod-wide event.
     """
@@ -149,8 +137,6 @@ def index_process_links(manifest_path: Path, *, parent_core: str | None = None,
                         "host_pid": host_pid,
                         "starttime_ticks": identity.get("starttime"),
                         "container_id": identity.get("container_id"),
-                        "nspid": _nspid(identity),
-                        "nspid_unavailable_reason": identity.get("nspid_unavailable_reason"),
                         "capture_interval_monotonic_ns": interval,
                         "nt_prstatus": note})
     by_pid = {row["host_pid"]: row for row in records}
@@ -182,47 +168,8 @@ def index_process_links(manifest_path: Path, *, parent_core: str | None = None,
             "child_capture_interval_monotonic_ns":
                 child["capture_interval_monotonic_ns"],
         })
-    cmd_match = {"status": "not_requested"}
-    if parent_core is not None and cmd_child_pid is not None:
-        parent_name = Path(parent_core).name
-        parent = next((row for row in records if row["file"] == parent_name), None)
-        if parent is None:
-            cmd_match = {"status": "evidence_missing",
-                         "reason": "parent Core not found in manifest"}
-        else:
-            children = [row for row in records
-                        if any(edge["parent_host_pid"] == parent["host_pid"] and
-                               edge["child_host_pid"] == row["host_pid"]
-                               for edge in edges)]
-            # exec.Cmd.Process.Pid is seen from the *parent* namespace.
-            # A child can enter a further descendant namespace, so taking
-            # the last NSpid number would be wrong in that case.
-            parent_nspid = parent["nspid"]
-            level = len(parent_nspid) - 1 if parent_nspid else None
-            mapping_valid = (level is not None and
-                             parent_nspid[0] == parent["host_pid"])
-            matches = [row for row in children
-                       if mapping_valid and row["nspid"] and
-                       len(row["nspid"]) > level and
-                       row["nspid"][0] == row["host_pid"] and
-                       row["nspid"][level] == cmd_child_pid]
-            if len(matches) == 1:
-                cmd_match = {"status": "namespace_pid_and_parent_matched",
-                             "cmd_pid_in_target_namespace": cmd_child_pid,
-                             "nspid_namespace_level": level,
-                             "child_host_pid": matches[0]["host_pid"],
-                             "child_core": matches[0]["core"]}
-            elif len(matches) > 1:
-                cmd_match = {"status": "ambiguous_namespace_pid",
-                             "candidate_host_pids": [row["host_pid"] for row in matches]}
-            else:
-                cmd_match = {"status": "unconfirmed_namespace_mapping",
-                             "cmd_pid_in_target_namespace": cmd_child_pid,
-                             "host_child_candidates": [row["host_pid"] for row in children],
-                             "reason": "no unique child Core with matching NSpid and parent edge"}
-    return {"schema": "kkudrok-go127-process-links/1", "manifest": str(manifest_path),
+    return {"schema": "kkudrok-go127-process-links/2", "manifest": str(manifest_path),
             "atomicity": manifest.get("atomicity"), "processes": records,
-            "parent_edges": edges, "exec_cmd_child_match": cmd_match,
+            "parent_edges": edges,
             "limits": ["Parent edge comes from stored NT_PRSTATUS, not execution history.",
-                       "Per-process Core capture intervals may differ.",
-                       "exec.Cmd PID is not equated to host PID without NSpid."]}
+                       "Per-process Core capture intervals may differ."]}

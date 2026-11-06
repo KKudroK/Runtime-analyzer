@@ -1,4 +1,4 @@
-"""Check PID namespace level matching and its explicit uncertainty state."""
+"""PodDump Core의 NT_PRSTATUS 부모·자식 관계와 수집 시각을 확인한다."""
 from __future__ import annotations
 
 import json
@@ -28,37 +28,47 @@ class _FakeCore:
 
 
 class ProcessLinkTests(unittest.TestCase):
-    def _run(self, child_nspid):
+    def _run(self, child_interval: tuple[int, int]) -> dict:
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             for filename in ("parent.core", "child.core"):
                 (folder / filename).write_bytes(b"fixture")
             records = []
-            for filename, pid, pids in (
-                    ("parent.core", 100, [100, 10]),
-                    ("child.core", 101, child_nspid)):
+            for filename, pid, interval in (
+                    ("parent.core", 100, (10, 20)),
+                    ("child.core", 101, child_interval)):
                 records.append({"file": filename, "status": "complete",
-                                "identity": {"pid": pid, "host_pid": pid,
-                                             "nspid": pids, "starttime": pid},
-                                "details": {"all_threads_stopped_ns": 10,
-                                            "capture_complete_ns": 20}})
+                                "identity": {"pid": pid, "starttime": pid},
+                                "details": {"all_threads_stopped_ns": interval[0],
+                                            "capture_complete_ns": interval[1]}})
             manifest = folder / "manifest.json"
             manifest.write_text(json.dumps({"processes": records}), encoding="utf-8")
             with patch("go127_pipeline.core_flow.capture.CoreImage", _FakeCore):
-                return index_process_links(manifest, parent_core="parent.core",
-                                           cmd_child_pid=11)
+                return index_process_links(manifest)
 
-    def test_parent_namespace_level_not_last_child_level(self):
-        report = self._run([101, 11, 1])
-        self.assertEqual(report["exec_cmd_child_match"]["status"],
-                         "namespace_pid_and_parent_matched")
-        self.assertEqual(report["exec_cmd_child_match"]["nspid_namespace_level"], 1)
-        self.assertTrue(report["parent_edges"][0]["capture_intervals_overlap"])
+    def test_parent_child_relation_with_overlapping_intervals(self):
+        report = self._run((15, 25))
+        self.assertEqual(report["schema"], "kkudrok-go127-process-links/2")
+        self.assertEqual(len(report["parent_edges"]), 1)
+        edge = report["parent_edges"][0]
+        self.assertEqual((edge["parent_host_pid"], edge["child_host_pid"]),
+                         (100, 101))
+        self.assertEqual(edge["status"],
+                         "host_parent_relation_with_overlapping_capture_intervals")
+        self.assertTrue(edge["capture_intervals_overlap"])
+        self.assertEqual(edge["locations"][0]["kind"], "synthetic_test_note")
+        self.assertNotIn("exec_cmd_child_match", report)
 
-    def test_missing_nspid_does_not_guess_host_mapping(self):
-        report = self._run(None)
-        self.assertEqual(report["exec_cmd_child_match"]["status"],
-                         "unconfirmed_namespace_mapping")
+    def test_parent_child_relation_with_separate_intervals(self):
+        report = self._run((30, 40))
+        self.assertEqual(len(report["parent_edges"]), 1)
+        edge = report["parent_edges"][0]
+        self.assertEqual((edge["parent_host_pid"], edge["child_host_pid"]),
+                         (100, 101))
+        self.assertEqual(edge["status"], "host_parent_pid_match_nonatomic")
+        self.assertFalse(edge["capture_intervals_overlap"])
+        self.assertEqual(edge["parent_capture_interval_monotonic_ns"], [10, 20])
+        self.assertEqual(edge["child_capture_interval_monotonic_ns"], [30, 40])
 
 
 if __name__ == "__main__":
