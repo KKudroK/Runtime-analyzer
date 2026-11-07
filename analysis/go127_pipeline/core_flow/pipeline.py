@@ -96,7 +96,8 @@ def run(core_path: Path, manifest_path: Path, out: Path, *,
                 scan_budget_bytes=string_scan_mib << 20,
                 max_string_bytes=max_string_bytes)
             calls, call_stats = index_control_transfers(
-                core, recovery["functions"], max_code_mib << 20)
+                core, recovery["functions"], max_code_mib << 20,
+                prioritize_application=True)
             threads = os_thread_registers(core, recovery)
             bundle = make_ghidra_bundle(
                 core, recovery["modules"], recovery["functions"],

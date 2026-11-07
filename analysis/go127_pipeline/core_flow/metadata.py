@@ -9,7 +9,7 @@ https://github.com/golang/go/blob/go1.27.3/src/internal/abi/symtab.go
 
 이 파일은 이전의 세 파일을 합친 것이다.
   * src/go_metadata_probe.py 의 공통 판독 메서드 (Probe)
-  * analysis/recover_code.py 의 Go 1.27 판독기 (Go127CodeProbe, classify)
+  * analysis/recover_code.py 의 Go 1.27 판독기 (Go127CodeProbe)
   * analysis/go127_pipeline/profile.py 의 빌드 식별과 레이아웃 검증
 
 Go 1.26+는 pcHeader.textStart를 0으로 둔다. 따라서 함수표 entry 오프셋은
@@ -25,6 +25,8 @@ import re
 import struct
 import time
 
+from .module_origin import bind_buildinfo_to_modules, classify_function, read_module_origin
+
 
 class RejectedMetadata(ValueError):
     """A candidate did not satisfy the implemented metadata constraints."""
@@ -38,6 +40,8 @@ def require(condition, reason):
 BUILD_MAGIC = b"\xff Go buildinf:"
 PC_MAGIC = b"\xf1\xff\xff\xff\x00\x00"
 MAX_NAME = 16 << 10
+MAX_BUILDINFO_MARKERS = 1024
+MAX_MODINFO_TOTAL_BYTES = 8 << 20
 
 
 class Probe:
@@ -292,6 +296,7 @@ class Go127CodeProbe(Probe):
                     "<IIIIIi", desc, 16)
                 row = {
                     "index": index, "name": name, "entry": pc, "end": end_pc,
+                    "module_va": module["address"],
                     "upper_bound_bytes": end_pc - pc,
                     "zero_sized_entry": end_pc == pc,
                     "descriptor_va": desc_va, "name_va": name_va,
@@ -323,7 +328,6 @@ class Go127CodeProbe(Probe):
                                    "Go127_source_file_name"))
                 except (ValueError, UnicodeError) as exc:
                     row["file_line_status"] = f"unavailable: {exc}"
-                row["category"] = classify(row)
                 row["metadata_evidence"] = [
                     self.evidence(row["ftab_entry_va"], 8,
                                   "Go127_function_table_entry"),
@@ -342,9 +346,23 @@ class Go127CodeProbe(Probe):
         started = time.perf_counter_ns()
         matches, scan = self.scan([PC_MAGIC, BUILD_MAGIC])
         builds = []
-        for address in sorted(matches[BUILD_MAGIC]):
+        build_markers = sorted(matches[BUILD_MAGIC])
+        if len(build_markers) > MAX_BUILDINFO_MARKERS:
+            self.rejected.append({
+                "kind": "buildinfo_budget", "reason": "candidate count limit",
+                "candidate_count": len(build_markers),
+                "processed": MAX_BUILDINFO_MARKERS})
+        modinfo_bytes_remaining = MAX_MODINFO_TOTAL_BYTES
+        for address in build_markers[:MAX_BUILDINFO_MARKERS]:
             try:
-                builds.append(self.buildinfo(address))
+                build = self.buildinfo(address)
+                if re.fullmatch(r"go1\.27(?:\.\d+)?", build["version_base"]):
+                    build["module_info"] = read_module_origin(
+                        self, build, max_modinfo_bytes=modinfo_bytes_remaining)
+                    if build["module_info"].get("evidence") is not None:
+                        modinfo_bytes_remaining -= build["module_info"]["location"]["length"]
+                    build["settings"] = read_build_settings(self, build)
+                builds.append(build)
             except (ValueError, UnicodeError) as exc:
                 self.rejected.append(
                     {"kind": "buildinfo", "address": address, "reason": str(exc)})
@@ -396,7 +414,10 @@ class Go127CodeProbe(Probe):
                             "text, and buildinfo")
                     module["pc_header"] = header
                     module["resident_elf_header"] = (
-                        matching_elfs[0]["header_address"] if matching_elfs else None)
+                        matching_elfs[0]["header_address"]
+                        if len(matching_elfs) == 1 else None)
+                    module["resident_elf_headers"] = [
+                        elf["header_address"] for elf in matching_elfs]
                     modules.append(module)
                 except (ValueError, UnicodeError) as exc:
                     self.rejected.append({
@@ -407,11 +428,23 @@ class Go127CodeProbe(Probe):
         if not modules:
             raise RejectedMetadata(
                 "no validated Go 1.27 moduledata; code addresses cannot be computed")
+        # A resident ELF binds buildinfo, moduledata, and code to one mapped
+        # image.  Without that header, a single build and single module is a
+        # bounded candidate; multiple candidates must not borrow builds[0].
+        builds_by_address = {build["address"]: build for build in supported_builds}
+        bind_buildinfo_to_modules(
+            modules, supported_builds, resident_elfs, self.inside_elf)
         functions, bad_functions = [], []
         for module in modules:
             rows, rejected = self.functions(module["pc_header"], module)
             functions.extend(rows)
             bad_functions.extend(rejected)
+        modules_by_address = {module["address"]: module for module in modules}
+        for function in functions:
+            binding = modules_by_address[function["module_va"]]["build_info_binding"]
+            build = builds_by_address.get(binding["buildinfo_va"])
+            function.update(classify_function(
+                function, build["module_info"] if build else None, binding))
         functions.sort(key=lambda row: row["entry"])
         starts = [row["entry"] for row in functions]
         threads = []
@@ -440,6 +473,10 @@ class Go127CodeProbe(Probe):
             "rejected_candidates": self.rejected,
             "summary": {
                 "go_version": sorted({b["version_base"] for b in supported_builds}),
+                "buildinfo_markers_seen": len(build_markers),
+                "buildinfo_markers_processed": min(len(build_markers), MAX_BUILDINFO_MARKERS),
+                "modinfo_bytes_read": MAX_MODINFO_TOTAL_BYTES - modinfo_bytes_remaining,
+                "modinfo_read_budget_bytes": MAX_MODINFO_TOTAL_BYTES,
                 "function_count": len(functions),
                 "rejected_function_count": len(bad_functions),
                 "categories": dict(Counter(row["category"] for row in functions)),
@@ -461,17 +498,6 @@ class Go127CodeProbe(Probe):
                 "Missing executable mappings are not filled from target files.",
             ],
         }
-
-
-def classify(row):
-    name = row["name"]
-    if name.startswith("main."):
-        return "application"
-    if name.startswith("runtime.") or name.startswith("internal/runtime."):
-        return "runtime"
-    # This bounded fixture has no Go module path. Other packages may be
-    # standard-library or third-party; do not silently assert either.
-    return "other_or_unknown"
 
 
 PROFILE = {
@@ -553,6 +579,12 @@ def read_build_settings(probe: ProfiledProbe, build: dict) -> dict:
     Go version 문자열만 추출하는 기존 Probe 위에 설정 문자열 파서를 얹는다.
     파싱 실패는 빈 설정을 만들어 확정 판정으로 바꾸지 않고 이유를 남긴다.
     """
+    module_info = build.get("module_info")
+    if module_info and module_info.get("status") == "unavailable":
+        # The settings share the same framed string as the module rows.  A
+        # damaged frame cannot safely assert either provenance or layout key.
+        return {"values": {}, "status": "unavailable",
+                "reason": module_info.get("reason") or "invalid Go modinfo framing"}
     try:
         address = build["address"] + 32
         length, width = probe.varint(address)
@@ -590,8 +622,17 @@ def check_profile(probe: ProfiledProbe, recovery: dict) -> dict:
             f"ambiguous Go patch versions in Core: {sorted(versions)}")
     version = next(iter(versions))
     build = builds[0]
-    settings = read_build_settings(probe, build)
+    settings = build.get("settings") or read_build_settings(probe, build)
     values = settings["values"]
+    settings_per_build = [row.get("settings") or read_build_settings(probe, row)
+                          for row in builds]
+    identity_keys = ("GOOS", "GOARCH", "GOAMD64", "CGO_ENABLED", "GOEXPERIMENT")
+    settings_consistent = all(
+        candidate["version"] == build["version"] and
+        row.get("status") != "unavailable" and
+        tuple(row["values"].get(key) for key in identity_keys) ==
+        tuple(values.get(key) for key in identity_keys)
+        for candidate, row in zip(builds, settings_per_build))
     for key, expected in (("GOOS", "linux"), ("GOARCH", "amd64")):
         if key in values:
             require(values[key] == expected, f"unsupported {key}={values[key]}")
@@ -605,7 +646,7 @@ def check_profile(probe: ProfiledProbe, recovery: dict) -> dict:
     # GOEXPERIMENT may be recorded in runtime.buildVersion's X: suffix, not
     # as a separate BuildInfo Settings entry.  Keep both raw observations.
     experiment = recorded_experiment or experiment_suffix or "unrecorded"
-    tested = (version == "go1.27.3" and
+    tested = (settings_consistent and version == "go1.27.3" and
               all(values.get(k) == v for k, v in
                   PROFILE["tested_settings"].items()) and
               experiment in ("unrecorded", "none"))
@@ -629,6 +670,8 @@ def check_profile(probe: ProfiledProbe, recovery: dict) -> dict:
         "runtime_private_profile_id": (
             PROFILE["runtime_private_profile_id"] if tested else None),
         "tested_build_settings_match": tested,
+        "multiple_build_settings_consistent": settings_consistent,
+        "buildinfo_candidate_count": len(builds),
         "settings": settings,
         "build_evidence": build["evidence"],
         "source_layout_refs": PROFILE["source"],

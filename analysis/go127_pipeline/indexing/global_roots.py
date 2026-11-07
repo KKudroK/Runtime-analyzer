@@ -272,7 +272,11 @@ def _type_hint_for_store(core, instructions: list, store_index: int,
 
 
 def _app_store_references(core, recovery: dict, slots: list[dict]) -> int:
-    """Associate main.* RIP-relative STORE instructions with GC pointer slots."""
+    """Associate classified app STORE instructions with GC pointer slots.
+
+    A function in the main module's subpackage is app code even when its name
+    does not start with ``main.``.  Unknown provenance is never promoted here.
+    """
     by_va = {row["slot_va"]: row for row in slots}
     functions = sorted(recovery["functions"], key=lambda f: f["entry"])
     starts = [f["entry"] for f in functions]
@@ -281,7 +285,7 @@ def _app_store_references(core, recovery: dict, slots: list[dict]) -> int:
     engine.detail = True
     linked = 0
     for function in functions:
-        if not function["name"].startswith("main.") or not function["code_range_stored"]:
+        if function.get("category") != "application" or not function["code_range_stored"]:
             continue
         size = function["end"] - function["entry"]
         if not 0 < size <= (1 << 20):

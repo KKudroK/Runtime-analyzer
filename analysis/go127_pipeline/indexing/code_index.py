@@ -7,6 +7,7 @@ ftab의 연속한 두 entry는 함수 바이트의 *상한*을 준다. 경계 �
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
@@ -16,29 +17,83 @@ from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 
-def index_control_transfers(core, functions: list[dict], byte_budget: int):
+def _source_rank(function: dict) -> int:
+    """Rank only *recorded build provenance*, never inferred maliciousness.
+
+    Older reports lack a source category, so retain their name/file heuristic.
+    Unknown code stays near the front because its provenance is unresolved.
+    """
+    ranks = {
+        "application": -1,
+        "other_or_unknown": 0,
+        "unknown": 0,
+        "dependency": 1,
+        "standard_library": 2,
+        "stdlib": 2,
+        "runtime": 3,
+        "compiler": 3,
+    }
+    category = function.get("category")
+    if category in ranks:
+        return ranks[category]
+    source = (function.get("file") or "").replace("\\", "/")
+    if function["name"].startswith("main."):
+        return -1
+    if function["name"].startswith(("runtime.", "internal/runtime.")):
+        return 3
+    if "/toolchain@" in source and "/src/" in source:
+        return 2
+    if "/pkg/mod/" in source:
+        return 1
+    return 0
+
+
+def index_control_transfers(core, functions: list[dict], byte_budget: int,
+                            prioritize_application: bool = False):
     """저장된 함수에서 CALL, 함수 시작점 JMP, 간접 JMP를 색인한다.
 
     같은 (호출자, 피호출자) 쌍이어도 서로 다른 지점이면 별도 근거다.
     JMP는 tail call이나 스위치 디스패치의 *후보*일 뿐이며, 실제 실행이나
     간접 JMP의 목적지는 이 정적 색인만으로 판정하지 않는다.
+
+    ``prioritize_application``은 한도에 닿을 때 출처가 확인된 앱 함수를
+    먼저 읽는다. 반환 순서는 항상 코드 주소 순서이며, 출처 없는 이전
+    결과는 기존의 주소 순서로 처리한다.
     """
     engine = Cs(CS_ARCH_X86, CS_MODE_64)
     engine.detail = True
     ordered = sorted(functions, key=lambda f: f["entry"])
+    decode_order = (sorted(ordered, key=lambda f: (_source_rank(f), f["entry"]))
+                    if prioritize_application else ordered)
     starts = [f["entry"] for f in ordered]
     start_set = set(starts)
     transfers, used, decoded, skipped = [], 0, 0, 0
+    decoded_by_category = Counter()
+    skipped_by_category = Counter()
+    skip_reasons_by_category = defaultdict(Counter)
     direct_calls = tail_jumps = indirect_jumps = 0
-    for func in ordered:
+    for func in decode_order:
         size = func["upper_bound_bytes"]
-        if (not 0 < size <= (1 << 20) or not func["code_range_stored"]
-                or not func["code_range_executable"] or used + size > byte_budget):
+        category = func.get("category") or "unclassified"
+        if not 0 < size <= (1 << 20):
+            reason = "invalid_interval"
+        elif not func["code_range_stored"]:
+            reason = "evidence_missing"
+        elif not func["code_range_executable"]:
+            reason = "not_executable"
+        elif used + size > byte_budget:
+            reason = "byte_budget"
+        else:
+            reason = None
+        if reason is not None:
             skipped += 1
+            skipped_by_category[category] += 1
+            skip_reasons_by_category[category][reason] += 1
             continue
         raw = core.va(func["entry"], size)
         used += size
         decoded += 1
+        decoded_by_category[category] += 1
         func["code_evidence"] = core.loc(
             va=func["entry"], length=size, raw=raw,
             kind="Go127_function_interval_upper_bound")
@@ -78,9 +133,11 @@ def index_control_transfers(core, functions: list[dict], byte_budget: int):
                 "call_pc": insn.address,
                 "caller_entry": func["entry"],
                 "caller_name": func["name"],
+                "caller_category": func.get("category"),
                 "target_pc": target,
                 "callee_entry": callee["entry"] if callee else None,
                 "target_name": callee["name"] if callee else None,
+                "target_category": callee.get("category") if callee else None,
                 "evidence": core.loc(
                     va=insn.address, length=insn.size,
                     raw=bytes(insn.bytes), kind={
@@ -89,8 +146,15 @@ def index_control_transfers(core, functions: list[dict], byte_budget: int):
                         "indirect_jump_unresolved": "Go127_indirect_jump_opcode",
                     }[kind]),
             })
+    # Priority affects which intervals fit the byte budget, not evidence order.
+    transfers.sort(key=lambda row: row["site_pc"])
     return transfers, {"decoded_functions": decoded,
                        "skipped_functions": skipped,
+                       "decoded_by_category": dict(decoded_by_category),
+                       "skipped_by_category": dict(skipped_by_category),
+                       "skip_reasons_by_category": {
+                           category: dict(reasons)
+                           for category, reasons in skip_reasons_by_category.items()},
                        "code_bytes_read": used,
                        "call_sites": direct_calls,
                        "tail_jump_candidates": tail_jumps,
@@ -131,24 +195,10 @@ def make_ghidra_bundle(core, modules: list[dict], functions: list[dict],
         path.write_bytes(raw)
         members = [f for f in functions if start <= f["entry"] < end
                    and f["code_range_stored"] and f["end"] <= end]
-        # 함수 수 제한이 있을 때 Go 런타임보다 앱/서드파티 코드를 먼저 보낸다.
+        # 함수 수 제한이 있을 때 확인된 앱 출처와 미분류 코드를 먼저 보낸다.
         # 이는 선택 우선순위일 뿐 악성 여부 판정이 아니다. 전체 함수 목록은
         # 이미 index_control_transfers에서 보존되어 있다.
-        def source_rank(f):
-            source = (f.get("file") or "").replace("\\", "/")
-            # 테스트 바이너리처럼 앱 패키지가 main이면 표본 함수부터 Ghidra에
-            # 보낸다. 전체 함수/CALL 색인은 여전히 앞 단계에서 완료한다.
-            if f["name"].startswith("main."):
-                return -1
-            if f["name"].startswith(("runtime.", "internal/runtime.")):
-                return 3
-            if "/toolchain@" in source and "/src/" in source:
-                return 2
-            if "/pkg/mod/" in source:
-                return 1
-            return 0
-
-        members.sort(key=lambda f: (source_rank(f), f["entry"]))
+        members.sort(key=lambda f: (_source_rank(f), f["entry"]))
         # 0은 제한 없음. 비영(非零) 예산은 결과가 어떻게 잘렸는지 표시한다.
         selected = members[:max_functions] if max_functions else members
         function_list = folder / f"module_{module_index}_{start:x}.functions.tsv"
@@ -182,7 +232,7 @@ def make_ghidra_bundle(core, modules: list[dict], functions: list[dict],
 
 
 def render_app_disassembly(core, result, out_dir):
-    """`main.*` 함수의 저장된 바이트를 .bin/.asm으로 꺼낸다 (`code` 하위 명령).
+    """`application`으로 판정된 함수의 바이트를 .bin/.asm으로 꺼낸다.
 
     출력된 바이트의 원본 실행파일 대조는 별도 사후 평가에서 수행한다.
     """

@@ -3,10 +3,11 @@
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py summary    evidence.json
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py strings    evidence.json --grep "P4-VICTIM|LAB RANSOM"
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py types      evidence.json --grep "main\\."
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py functions  evidence.json --category application
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py globals    evidence.json
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py goroutines evidence.json
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py threads    evidence.json
-  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py calls      evidence.json --caller "^main\\."
+  python analysis/go127_pipeline/analyst_tools/kkudrok_view.py calls      evidence.json
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py object     objects.json
   python analysis/go127_pipeline/analyst_tools/kkudrok_view.py aes        aes.json
 
@@ -145,7 +146,29 @@ def cmd_types(args) -> None:
     if len(rows) > args.limit:
         print(f"... {len(rows) - args.limit}개 더 있음")
     print(LINE)
-    print("포인터 타입(*main.X)이 objects의 --pointer-type 후보다.")
+    print("포인터 타입(*패키지.X)이 objects의 --pointer-type 후보다.")
+
+
+def cmd_functions(args) -> None:
+    """Show function provenance, including app code outside ``main.*``."""
+    report = load(args.evidence)
+    pattern = re.compile(args.grep) if args.grep else None
+    rows = [value for value in nodes(report, "go_function")
+            if (not args.category or value.get("category") == args.category)
+            and (pattern is None or pattern.search(value.get("name", "")))]
+    rows.sort(key=lambda value: value.get("entry_va") or 0)
+    print(f"함수 {len(rows)}개" + (f" (분류: {args.category})" if args.category else ""))
+    print(LINE)
+    for value in rows[:args.limit]:
+        basis = value.get("category_basis") or {}
+        print(f"{h(value.get('entry_va')):>16}  {value.get('category') or '-':18} "
+              f"{value.get('name')}")
+        if basis:
+            print(f"{'':>18}근거 {basis.get('rule') or basis.get('reason') or '-'}"
+                  + (f" / {basis['module_path']}" if basis.get("module_path") else ""))
+    if len(rows) > args.limit:
+        print(f"... {len(rows) - args.limit}개 더 있음 (--limit 로 늘리기)")
+    print("분류는 빌드 메타데이터에 기록된 출처다. 실행 여부나 악성 여부는 뜻하지 않는다.")
 
 
 # ---------------------------------------------------------------- globals
@@ -199,17 +222,31 @@ def cmd_threads(args) -> None:
 # ---------------------------------------------------------------- calls
 def cmd_calls(args) -> None:
     r = load(args.evidence)
-    caller = re.compile(args.caller)
+    caller = re.compile(args.caller) if args.caller else None
     target = re.compile(args.target) if args.target else None
+    functions = nodes(r, "go_function")
+    classified = any("category" in function for function in functions)
+    app_entries = {function.get("entry_va") for function in functions
+                   if function.get("category") == "application"}
+
+    def selected(value: dict) -> bool:
+        if caller is not None:
+            return bool(caller.search(value.get("caller") or ""))
+        if classified:
+            return (value.get("caller_entry_va") in app_entries or
+                    value.get("caller_category") == "application")
+        # Older evidence files have no category; keep their historical view.
+        return bool(re.match(r"^main\.", value.get("caller") or ""))
+
     kinds = {"static_direct_call": "CALL", "static_tail_jump_candidate": "tail JMP",
              "static_indirect_jump_candidate": "간접 JMP"}
     rows = []
     for kind, label in kinds.items():
         for v in nodes(r, kind):
-            if caller.search(v.get("caller", "")) and (target is None or target.search(str(v.get("target")))):
+            if selected(v) and (target is None or target.search(str(v.get("target")))):
                 rows.append((v.get("site_pc", 0), label, v))
     rows.sort(key=lambda x: x[0])
-    print(f"호출 지점 {len(rows)}개 (호출자 필터: {args.caller})")
+    print(f"호출 지점 {len(rows)}개 (호출자 필터: {args.caller or 'application'})")
     print(LINE)
     for site, label, v in rows[: args.limit]:
         print(f"{h(site):>10}  {label:8} {v.get('caller', ''):36} -> {v.get('target') or '(대상 미해결)'}")
@@ -324,16 +361,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("summary", "strings", "types", "globals", "goroutines", "threads", "calls"):
+    for name in ("summary", "strings", "types", "functions", "globals", "goroutines", "threads", "calls"):
         p = sub.add_parser(name)
         p.add_argument("evidence", type=Path)
         p.add_argument("--limit", type=int, default=60)
         if name in ("strings", "types"):
             p.add_argument("--grep", help="정규식으로 걸러 보기")
+        if name == "functions":
+            p.add_argument("--category", help="예: application, dependency, runtime")
+            p.add_argument("--grep", help="함수 이름 정규식")
         if name == "globals":
             p.add_argument("--all", action="store_true", help="앱이 안 쓰는 칸까지 전부")
         if name == "calls":
-            p.add_argument("--caller", default=r"^main\.", help="호출자 함수 이름 정규식")
+            p.add_argument("--caller", help="호출자 함수 이름 정규식 (기본: application)")
             p.add_argument("--target", help="피호출 함수 이름 정규식")
     p = sub.add_parser("object")
     p.add_argument("objects", type=Path)
@@ -341,6 +381,7 @@ def main() -> int:
     p.add_argument("aes", type=Path)
     args = parser.parse_args()
     {"summary": cmd_summary, "strings": cmd_strings, "types": cmd_types,
+     "functions": cmd_functions,
      "globals": cmd_globals, "goroutines": cmd_goroutines, "threads": cmd_threads,
      "calls": cmd_calls, "object": cmd_object, "aes": cmd_aes}[args.cmd](args)
     return 0

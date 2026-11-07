@@ -87,6 +87,47 @@ def node(context, kind: str, ident: str, values: dict, locations: list[dict],
     }
 
 
+def buildinfo_nodes(context, recovery: dict, profile: dict) -> tuple[list[dict], dict[int, str]]:
+    """Keep each buildinfo separate so a module cannot borrow another image's origin."""
+    rows = []
+    ids = {}
+    builds = recovery["build_info"]
+    for build in builds:
+        build_id = f"build:{build['address']:x}"
+        ids[build["address"]] = build_id
+        settings = build.get("settings")
+        if settings is None:
+            # Compatibility with older recovery dictionaries containing one
+            # build only.  Multiple builds cannot share the selected profile.
+            settings = profile.get("settings", {}) if len(builds) == 1 else {}
+        module_info = build.get("module_info") or {}
+        locations = [build["evidence"], settings.get("evidence"),
+                     module_info.get("evidence")]
+        rows.append(node(context, "go_buildinfo", build_id,
+                         {"version": build["version"],
+                          "build_settings": settings.get("values", {}),
+                          "build_settings_status": settings.get("status", "available"),
+                          "module_info": {key: value for key, value in
+                                          module_info.items() if key != "evidence"}},
+                         locations))
+    return rows, ids
+
+
+def bound_module_edge(module: dict, build_ids: dict[int, str]) -> dict | None:
+    """Link only a uniquely bound build; ambiguous modules have no origin edge."""
+    binding = module.get("build_info_binding") or {}
+    status = binding.get("status")
+    if status not in ("resident_elf_bound", "single_candidate"):
+        return None
+    bound_id = build_ids.get(binding.get("buildinfo_va"))
+    if bound_id is None:
+        return None
+    return {"from": bound_id, "to": f"module:{module['address']:x}",
+            "relation": ("validated_profile" if status == "resident_elf_bound"
+                         else "candidate_build_binding"),
+            "binding_status": status}
+
+
 def assemble_report(core, context, recovery: dict, profile: dict,
                     calls: list[dict], call_stats: dict, threads: list[dict],
                     ghidra_request: dict, flows: dict | None,
@@ -94,28 +135,21 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                     goroutines: dict) -> dict:
     """색인된 근거만 출력한다. 미구현 경로는 `pending_decoders`로 남긴다."""
     rows, edges = [], []
-    build = next(b for b in recovery["build_info"]
-                 if b.get("version_base", b["version"].split(" X:", 1)[0])
-                 == profile["key"]["version"])
-    build_id = f"build:{build['address']:x}"
-    build_locations = [build["evidence"]]
-    if profile["settings"].get("evidence"):
-        build_locations.append(profile["settings"]["evidence"])
-    rows.append(node(context, "go_buildinfo", build_id,
-                     {"version": build["version"],
-                      "build_settings": profile["settings"]["values"]},
-                     build_locations))
+    build_rows, build_ids = buildinfo_nodes(context, recovery, profile)
+    rows.extend(build_rows)
 
     for module in recovery["modules"]:
         mid = f"module:{module['address']:x}"
         rows.append(node(context, "go_moduledata", mid,
                          {"text": module["text"], "etext": module["etext"],
                           "pc_header": module["pc_header_address"],
+                          "build_info_binding": module.get("build_info_binding"),
                           "layout": {k: v for k, v in module["layout"].items()
                                      if k != "evidence"}},
                          [module["evidence"], module["layout"]["evidence"]]))
-        edges.append({"from": build_id, "to": mid,
-                      "relation": "validated_profile"})
+        origin_edge = bound_module_edge(module, build_ids)
+        if origin_edge is not None:
+            edges.append(origin_edge)
         # 구간 주소는 검증했지만 구간 내용의 객체를 디코딩한 것은 아니다.
         for key in ("type_descriptor_range", "itab_range", "data_range", "bss_range"):
             begin, end = module["layout"][key]
@@ -138,11 +172,18 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                           "end_upper_bound_va": function["end"],
                           "file": function.get("file"),
                           "line": function.get("line_at_entry"),
+                          "module_va": function.get("module_va"),
+                          "package_path": function.get("package_path"),
+                          "category": function.get("category"),
+                          "category_basis": function.get("category_basis"),
                           "code_bytes_stored": function["code_range_stored"]},
                          function["metadata_evidence"] +
                          ([function["code_evidence"]] if function.get("code_evidence") else []),
                          structure="validated" if function["code_range_stored"]
                          else "evidence_missing"))
+        if function.get("module_va") is not None:
+            edges.append({"from": f"module:{function['module_va']:x}",
+                          "to": fid, "relation": "contains_function"})
 
     # 정적 타입 설명자는 실제 타입 메타데이터다. 힙에 이 타입의 살아 있는
     # 객체가 있다는 뜻은 아니다. itab도 인터페이스 구현 연결의 정적 표다.
@@ -187,8 +228,11 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                          {"site_pc": call["call_pc"],
                           "call_pc": call["call_pc"] if kind == "direct_call" else None,
                           "caller": call["caller_name"],
+                          "caller_entry_va": call.get("caller_entry"),
+                          "caller_category": call.get("caller_category"),
                           "target_pc": call["target_pc"],
                           "target": call["target_name"],
+                          "target_category": call.get("target_category"),
                           "meaning": {
                               "direct_call": "static direct call, execution not established",
                               "tail_jump_candidate": "direct JMP to another function entry; tail-call candidate only",

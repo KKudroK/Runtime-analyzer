@@ -77,6 +77,22 @@ class ProfileIdentityTests(unittest.TestCase):
                 check_profile(None, {"build_info": [
                     build("go1.27.0"), build("go1.27.3")]})
 
+    def test_same_patch_with_conflicting_build_settings_is_not_tested_layout(self):
+        first = {**build("go1.27.3"), "settings": {"values": BASE_SETTINGS}}
+        second = {**build("go1.27.3"), "address": 0x2000,
+                  "settings": {"values": {**BASE_SETTINGS, "GOAMD64": "v3"}}}
+        result = check_profile(None, {"build_info": [first, second]})
+        self.assertFalse(result["multiple_build_settings_consistent"])
+        self.assertEqual(result["runtime_private_layout_status"], "unverified_build")
+
+    def test_same_patch_with_conflicting_experiment_suffix_is_not_tested_layout(self):
+        first = {**build("go1.27.3"), "settings": {"values": BASE_SETTINGS}}
+        second = {**build("go1.27.3", "fieldtrack"), "address": 0x2000,
+                  "settings": {"values": BASE_SETTINGS}}
+        result = check_profile(None, {"build_info": [first, second]})
+        self.assertFalse(result["multiple_build_settings_consistent"])
+        self.assertFalse(result["tested_build_settings_match"])
+
     def test_unknown_patch_is_not_accepted_into_group(self):
         with patch("go127_pipeline.core_flow.metadata.read_build_settings"):
             with self.assertRaises(RejectedMetadata):

@@ -13,6 +13,7 @@ $core = 'C:/path/to/target.core'
 $manifest = 'C:/path/to/manifest.json'
 py -3.10 $tool run --core $core --manifest $manifest --out out/evidence.json
 py -3.10 analysis/go127_pipeline/analyst_tools/kkudrok_view.py summary out/evidence.json
+py -3.10 analysis/go127_pipeline/analyst_tools/kkudrok_view.py functions out/evidence.json --category application
 ```
 
 수동 분석 또는 부분 실행 명령은 `py -3.10 $tool --help`로 볼 수 있다. 예를 들어 검증된 전역 슬롯과 **분석자가 지정한 타입 가설**로 구조체를 읽는다.
@@ -27,7 +28,7 @@ py -3.10 $tool objects --core $core --manifest $manifest --root-slot 0x5BD3C0 --
 
 | 위치 | 역할 |
 | --- | --- |
-| `analysis/go127_pipeline/core_flow/` | `kkudrok_go.py` 진입점, 명령 분기, Core와 manifest 결합, 프로파일 검증, 근거 JSON |
+| `analysis/go127_pipeline/core_flow/` | `kkudrok_go.py` 진입점, 명령 분기, Core와 manifest 결합, Go 모듈 출처 및 프로파일 검증, 근거 JSON |
 | `analysis/go127_pipeline/indexing/` | 코드 CALL/JMP, 타입, 문자열 후보, 전역 포인터, goroutine 색인 |
 | `analysis/go127_pipeline/analyst_tools/` | 수동 타입 가설 기반 객체 해독, 알려진 AES 키 대조, JSON 뷰어 |
 | `analysis/go127_pipeline/ghidra_support/` | 선택적 Ghidra 실행과 P-code 내보내기 스크립트 |
@@ -42,12 +43,15 @@ py -3.10 $tool objects --core $core --manifest $manifest --root-slot 0x5BD3C0 --
 Core + manifest
   → 파일과 프로세스 식별, 수집 시각·누락 범위 확인
   → Go buildinfo·moduledata·함수표 및 레이아웃 검증
+  → 함수 이름을 buildinfo의 주 모듈과 대조해 앱 패키지 범위 분류
   → 전역 포인터·goroutine·타입·문자열 후보·CALL/JMP 색인
   → [선택] Ghidra P-code 후보 연결
   → 근거 위치와 판정 상태를 포함한 JSON
 ```
 
 `objects`, `aes-key`, `links`, `code`는 필요할 때 별도로 실행한다. `links`는 같은 manifest의 프로세스 관계를 확인한다. Ghidra는 `run --ghidra-headless <analyzeHeadless 경로>`를 지정할 때만 실행한다.
+
+앱 함수는 `main.*`와, 해당 Core의 검증된 buildinfo가 가리키는 **주 모듈의 하위 패키지 함수**다. 모듈 정보가 없거나 복수 이미지의 귀속이 모호하면 하위 패키지를 이름만으로 앱 소속으로 추정하지 않고 근거와 함께 보류한다. 이 분류는 `code`의 앱 코드 추출, 앱 전역 저장 명령 탐색, 함수 보기, 함수 수 제한이 걸린 Ghidra 내보내기에 사용한다. 전체 CALL/JMP 색인과 기본 Ghidra 묶음은 원래도 저장된 모든 함수가 대상이다. 앱 소속은 빌드 출처이지 실행 여부나 악성 여부의 판정이 아니다. 하위 패키지 분류는 단위 테스트를 통과했으며, 기존 PodDump 표본에 주 모듈 경로가 없어 실제 모듈 빌드 Core 검증은 아직 필요하다.
 
 현재 **Linux/amd64 Go 1.27.3, GOAMD64=v1, CGO_ENABLED=0**의 런타임 내부 레이아웃을 Core로 검증했다. 1.27.0~1.27.3은 메타데이터 레이아웃 후보군이며 각 Core의 구조 검증을 통과해야 한다. 전역 타입 자동 귀속, 힙 할당 상태, 프레임 지역값·반환값 흐름, LiME 대조는 아직 구현되지 않았다. 미구현 단계는 결과에 `partial` 또는 개별 상태로 기록한다.
 

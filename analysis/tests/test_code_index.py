@@ -3,11 +3,13 @@ from __future__ import annotations
 
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from go127_pipeline.indexing.code_index import index_control_transfers, index_direct_calls
+from go127_pipeline.indexing.code_index import (
+    index_control_transfers, index_direct_calls, make_ghidra_bundle)
 
 
 class FakeCore:
@@ -17,6 +19,10 @@ class FakeCore:
     def va(self, address: int, length: int) -> bytes:
         start = address - 0x1000
         return self.code[start:start + length]
+
+    def is_stored(self, address: int, length: int) -> bool:
+        start = address - 0x1000
+        return 0 <= start and start + length <= len(self.code)
 
     def loc(self, *, va: int, length: int, raw: bytes, kind: str) -> dict:
         return {"va": va, "length": length, "raw_hex": raw.hex(), "kind": kind}
@@ -72,6 +78,61 @@ class ControlTransferTests(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertEqual(stats["skipped_functions"], 1)
         self.assertEqual(stats["decoded_functions"], 1)
+
+    def test_category_priority_preserves_app_under_budget(self):
+        functions = [dict(row) for row in self.functions]
+        functions[0]["category"] = "runtime"
+        functions[1]["category"] = "application"
+        rows, stats = index_control_transfers(
+            FakeCore(self.code), functions, 0x10,
+            prioritize_application=True)
+        self.assertEqual(rows, [])
+        self.assertEqual(stats["decoded_by_category"], {"application": 1})
+        self.assertEqual(stats["skipped_by_category"], {"runtime": 1})
+        self.assertEqual(stats["skip_reasons_by_category"],
+                         {"runtime": {"byte_budget": 1}})
+        self.assertIn("code_evidence", functions[1])
+        self.assertNotIn("code_evidence", functions[0])
+
+    def test_priority_does_not_reorder_returned_evidence(self):
+        functions = [dict(row) for row in self.functions]
+        functions[0]["category"] = "runtime"
+        functions[1]["category"] = "application"
+        # App function at 0x1020 CALLs runtime function at 0x1000.
+        code = self.code[:0x20] + b"\xe8\xdb\xff\xff\xff" + self.code[0x25:]
+        rows, _ = index_control_transfers(
+            FakeCore(code), functions, 0x40,
+            prioritize_application=True)
+        self.assertEqual([row["site_pc"] for row in rows], sorted(
+            row["site_pc"] for row in rows))
+        self.assertEqual(rows[-1]["caller_entry"], 0x1020)
+        self.assertEqual(rows[-1]["caller_category"], "application")
+        self.assertEqual(rows[-1]["target_category"], "runtime")
+
+    def test_ghidra_cap_prefers_category_over_main_prefix(self):
+        functions = [dict(row) for row in self.functions]
+        functions[0]["category"] = "runtime"
+        functions[1]["category"] = "application"
+        module = {"address": 0x3000, "text": 0x1000, "etext": 0x1030}
+        with tempfile.TemporaryDirectory() as folder:
+            result = make_ghidra_bundle(
+                FakeCore(self.code), [module], functions, Path(folder),
+                max_functions=1)
+        selected = result["modules"][0]
+        self.assertEqual(selected["function_count_selected"], 1)
+        self.assertEqual(selected["functions"][0]["entry_va"], 0x1020)
+
+    def test_ghidra_cap_keeps_name_fallback_without_category(self):
+        functions = [dict(row) for row in self.functions]
+        functions[0]["name"] = "runtime.first"
+        functions[1]["name"] = "main.app"
+        module = {"address": 0x3000, "text": 0x1000, "etext": 0x1030}
+        with tempfile.TemporaryDirectory() as folder:
+            result = make_ghidra_bundle(
+                FakeCore(self.code), [module], functions, Path(folder),
+                max_functions=1)
+        self.assertEqual(result["modules"][0]["functions"][0]["entry_va"],
+                         0x1020)
 
 
 if __name__ == "__main__":
