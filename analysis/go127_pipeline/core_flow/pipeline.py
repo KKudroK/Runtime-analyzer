@@ -35,10 +35,9 @@ from ..analyst_tools.resources import extract_resources
 from .capture import index_process_links, open_capture
 from ..indexing.code_index import index_control_transfers, make_ghidra_bundle, render_app_disassembly
 from ..indexing.carving import index_carved_formats
-from ..indexing.origin import index_executable_origins
+from ..indexing.exec_regions import index_executable_origins
 from .evidence import assemble_report, os_thread_registers
-from .extended import analyze_extended_core
-from .receiver_extension import analyze_method_receiver_objects
+from .extended import analyze_extended_core, analyze_method_receiver_objects
 from ..ghidra_support.ghidra_pcode import attach_stopped_thread_registers, combine_flows, run_ghidra
 from ..indexing.global_roots import GlobalRootError, index_global_roots
 from ..indexing.goroutines import GoroutineIndexError, index_goroutines, index_parked_stack_slices
@@ -509,7 +508,8 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
         report["reference_graph"] = graph
         report["resource_analysis"] = extract_resources(report)
         report["artifact_analysis"] = build_artifact_candidates(
-            report, reference_graph=graph, static_calls=static_calls)
+            report, reference_graph=graph, static_calls=static_calls,
+            resource_analysis=report["resource_analysis"])
         report["linked_analysis_graph"] = join_analysis_graph(
             graph, report["artifact_analysis"], object_goroutines, frame_slots)
         report["elapsed_ms"] = round((perf_counter() - start) * 1000, 3)

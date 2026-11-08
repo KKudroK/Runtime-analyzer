@@ -4,11 +4,12 @@
 
     core_flow/       진입점, 실행 흐름, Core/manifest 결합, 프로파일, 근거 JSON
     indexing/        함수 호출, 타입, 문자열, 전역 뿌리, goroutine 색인
-    analyst_tools/   수동 타입 가설 기반 객체 해독, 알려진 AES 키 검증, JSON 뷰어
+    analyst_tools/   자동 객체·참조·자원·아티팩트 후보와 수동 객체 해독, 키 검증, 뷰어
     ghidra_support/  선택적인 Ghidra 실행, P-code 해석, Java 스크립트
 
-`run`은 core_flow.pipeline이 indexing 단계와 선택적 Ghidra 단계를 호출한다.
-객체 해독과 알려진 키 검증은 별도 하위 명령으로 실행한다.
+`run`은 core_flow.pipeline이 indexing, 조건에 맞는 객체·참조·자원·아티팩트
+후보 분석, 선택적 Ghidra 단계를 호출한다. 루트·타입 가설을 수동 지정하는
+`objects`와 알려진 키 검증은 별도 하위 명령이다.
 
 전역 타입의 자동 귀속, mspan 할당 상태, 프레임 지역값/반환값, LiME 대조는
 아직 구현되지 않았으므로 상태를 명시하고 값을 만들지 않는다.

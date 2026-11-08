@@ -28,9 +28,9 @@ py -3.10 $tool objects --core $core --manifest $manifest --root-slot 0x5BD3C0 --
 
 | 위치 | 역할 |
 | --- | --- |
-| `analysis/go127_pipeline/core_flow/` | `kkudrok_go.py` 진입점, 명령 분기, Core와 manifest 결합, Go 모듈 출처 및 프로파일 검증, 근거 JSON |
-| `analysis/go127_pipeline/indexing/` | 코드 CALL/JMP, 타입, 문자열·형식 후보, 전역 포인터, goroutine·대기 상태, 프레임·스택 칸, 줄·CFG 색인 |
-| `analysis/go127_pipeline/analyst_tools/` | 타입이 확인된 메서드 수신자 객체·map·chan 해독, 참조·자원·아티팩트 후보 연결, 수동 객체 분석, 알려진 AES 키 대조, JSON 뷰어 |
+| `analysis/go127_pipeline/core_flow/` | `kkudrok_go.py` 진입점, 명령 분기, Core와 manifest 결합, Go 모듈 출처 및 프로파일 검증, 확장 분석 연결, 근거 JSON |
+| `analysis/go127_pipeline/indexing/` | 코드 CALL/JMP, 타입, 문자열·형식 후보, 전역 포인터, goroutine·대기 상태, 프레임·스택 칸, 줄·CFG와 실행 매핑 출처(`exec_regions.py`) 색인 |
+| `analysis/go127_pipeline/analyst_tools/` | 기본 `run`이 호출하는 객체·참조·자원·아티팩트 후보 분석과 별도 `objects`·`aes-key`·JSON 뷰어 |
 | `analysis/go127_pipeline/ghidra_support/` | 선택적 Ghidra 실행과 P-code 내보내기 스크립트 |
 | `analysis/validation/` | 여러 ELF Core를 중복 해시로 묶어 전수 회귀하는 실행기와 대기·실행 중 goroutine 검증용 Go 소스 |
 | `src/kkudrok_runtime_reader/core.py` | ELF Core 주소를 저장 바이트와 파일 오프셋으로 연결하는 공용 판독기 |
@@ -53,6 +53,8 @@ Core + manifest
 ```
 
 `objects`, `aes-key`, `links`, `code`는 필요할 때 별도로 실행한다. `links`는 같은 manifest의 프로세스 관계를 확인한다. Ghidra는 `run --ghidra-headless <analyzeHeadless 경로>`를 지정할 때만 실행한다.
+
+프레임 복원은 pcsp 되감기 결과를 기준으로 보고, 저장된 BP 사슬은 교차 확인 근거로 별도 기록한다. `run`의 조건에 맞는 메서드 수신자 객체, 참조 그래프, 자원·아티팩트 후보 분석은 자동 실행된다. 별도 `objects` 명령은 분석자가 루트와 타입 가설을 지정하는 더 깊은 해독이다.
 
 앱 함수는 `main.*`와, 해당 Core의 검증된 buildinfo가 가리키는 **주 모듈의 하위 패키지 함수**다. 모듈 정보가 없거나 복수 이미지의 귀속이 모호하면 하위 패키지를 이름만으로 앱 소속으로 추정하지 않고 근거와 함께 보류한다. 이 분류는 `code`의 앱 코드 추출, 앱 전역 저장 명령 탐색, 함수 보기, 함수 수 제한이 걸린 Ghidra 내보내기에 사용한다. 전체 CALL/JMP 색인과 기본 Ghidra 묶음은 원래도 저장된 모든 함수가 대상이다. 앱 소속은 빌드 출처이지 실행 여부나 악성 여부의 판정이 아니다. 하위 패키지 분류는 단위 테스트를 통과했으며, 기존 PodDump 표본에 주 모듈 경로가 없어 실제 모듈 빌드 Core 검증은 아직 필요하다.
 

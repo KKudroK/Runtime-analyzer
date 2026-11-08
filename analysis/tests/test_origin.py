@@ -6,7 +6,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from go127_pipeline.indexing.origin import index_executable_origins  # noqa: E402
+from go127_pipeline.indexing.exec_regions import index_executable_origins  # noqa: E402
 
 
 class FakeCore:

@@ -62,6 +62,7 @@ def _root_path(graph: dict | None, obj: dict) -> dict:
 def build_artifact_candidates(report_or_objects: dict | list[dict], *,
                               reference_graph: dict | None = None,
                               static_calls: list[dict] | None = None,
+                              resource_analysis: dict | None = None,
                               max_objects: int = 4096,
                               max_args: int = 128) -> dict:
     """Build command configuration and resource-reference candidates.
@@ -102,7 +103,16 @@ def build_artifact_candidates(report_or_objects: dict | list[dict], *,
         links.append({"from": obj_id, "to": artifact_id,
                       "relation": "typed_object_fields_define_configuration",
                       "basis": "validated_type_descriptor_and_stored_field_bytes"})
-    resources = extract_resources(report, max_objects=max_objects)
+    # The caller may already have extracted resources from this object report.
+    # Reuse that result so one run does not walk the same decoded objects twice.
+    if resource_analysis is None:
+        resources = extract_resources(report, max_objects=max_objects)
+    else:
+        if (resource_analysis.get("schema") != "kkudrok-go127-resource-references/1"
+                or not isinstance(resource_analysis.get("resources"), list)
+                or not isinstance(resource_analysis.get("scan_truncated"), bool)):
+            raise ValueError("invalid precomputed resource analysis")
+        resources = resource_analysis
     for row in resources["resources"]:
         va = row.get("typed_object_va")
         if not isinstance(va, int):

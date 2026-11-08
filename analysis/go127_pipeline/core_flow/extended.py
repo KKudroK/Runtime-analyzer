@@ -3,11 +3,20 @@
 Each pass reports its own coverage and failure.  A failed or unsupported
 decoder never turns into an empty "nothing found" result.  The output is
 analysis of a captured instant, not an execution trace or a kernel assertion.
+The receiver pass consumes frame storage from the earlier passes, but retains
+its own result and failure status in the pipeline.
 """
 from __future__ import annotations
 
 from bisect import bisect_right
 
+from ..analyst_tools.analysis_graph import join_analysis_graph
+from ..analyst_tools.artifacts import build_artifact_candidates
+from ..analyst_tools.containers import decode_containers_in_report
+from ..analyst_tools.objects import (decode_live_method_receivers,
+                                     interpret_resources)
+from ..analyst_tools.ref_graph import build_reference_graph
+from ..analyst_tools.resources import extract_resources
 from ..indexing.cfg import index_cfg
 from ..indexing.line_table import GoLineMapper, index_line_table
 from ..indexing.stack_maps import index_frame_storage
@@ -177,3 +186,62 @@ def analyze_extended_core(core, recovery: dict, profile: dict,
             "Kernel fd/VMA/Pod claims require LiME and capture-time correlation.",
         ],
     }
+
+
+def analyze_method_receiver_objects(core, recovery: dict, profile: dict,
+                                    types: dict, goroutines: dict,
+                                    extended: dict) -> dict:
+    """Produce a bounded Core-only graph from validated live receiver slots.
+
+    This pass never infers a receiver solely from a method name: ArgInfo,
+    ArgLiveInfo, the GC argument bitmap, and an in-Core pointer descriptor
+    must agree.  The pipeline reports its status separately from the earlier
+    CFG, frame, and wait passes.
+    """
+    frame_storage = extended.get("frame_storage") or {}
+    receivers = decode_live_method_receivers(
+        core, recovery, profile, types, frame_storage)
+    if receivers.get("status") not in ("bounded_complete", "partial"):
+        return {"status": receivers.get("status", "evidence_missing"),
+                "reason": receivers.get("reason"),
+                "method_receivers": receivers,
+                "reference_graph": None, "containers": None,
+                "resources": None, "artifacts": None,
+                "linked_graph": None}
+
+    decoded = [row["object"] for row in receivers.get("receivers", ())
+               if row.get("status") == "typed_receiver_spill_candidate"
+               and row.get("object", {}).get("status") == "decoded_bytes"]
+    views = [{"object_va": obj.get("object_va"),
+              "views": interpret_resources(core, obj)} for obj in decoded]
+    object_report = {"objects": decoded, "resource_views": views}
+    frame_slots = [
+        {**row, "status": "validated_pointer_slot",
+         "frame_id": f"pcsp:{row['goid']}:{row['frame_depth']}"}
+        for row in frame_storage.get("pointer_slots", ())
+        if row.get("status") == "pointer_bytes_observed"]
+
+    graph = build_reference_graph(
+        object_report, frame_slots=frame_slots,
+        method_receivers=receivers.get("receivers", ()))
+    containers = decode_containers_in_report(core, recovery, profile,
+                                             object_report)
+    resources = extract_resources(object_report)
+    artifacts = build_artifact_candidates(
+        object_report, reference_graph=graph, resource_analysis=resources)
+    linked = join_analysis_graph(graph, artifacts, goroutines,
+                                 frame_slots)
+    partial = any(row.get("status") == "partial" for row in
+                  (receivers, graph, containers, resources, artifacts, linked))
+    return {"status": "partial" if partial else "bounded_complete",
+            "method_receivers": receivers,
+            "reference_graph": graph,
+            "containers": containers,
+            "resources": resources,
+            "artifacts": artifacts,
+            "linked_graph": linked,
+            "limits": [
+                "A live receiver spill is a capture-time candidate, not a source variable name.",
+                "The graph is a captured reference relation, not execution history.",
+                "Heap allocation state and kernel FD/Pod state remain unconfirmed.",
+            ]}

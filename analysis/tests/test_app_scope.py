@@ -1,9 +1,15 @@
-"""Application ownership is derived from Core buildinfo, not `main.*` alone."""
+"""Related regression cases grouped without dropping assertions."""
 from __future__ import annotations
 
 from pathlib import Path
 import sys
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+import json
+import struct
+import tempfile
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -12,8 +18,12 @@ from go127_pipeline.core_flow.module_origin import (  # noqa: E402
     INFO_END, INFO_START, bind_buildinfo_to_modules, classify_function,
     function_package, read_module_origin,
 )
+from go127_pipeline.analyst_tools.kkudrok_view import cmd_calls, cmd_functions
+from go127_pipeline.indexing.global_roots import _app_store_references
+from go127_pipeline.core_flow.evidence import buildinfo_nodes, bound_module_edge
 
 
+# test_app_scope
 def uvarint(value: int) -> bytes:
     out = bytearray()
     while value >= 128:
@@ -153,6 +163,107 @@ class AppScopeTests(unittest.TestCase):
         self.assertEqual(bound[0]["build_info_binding"]["status"],
                          "resident_elf_bound")
         self.assertEqual(bound[0]["build_info_binding"]["buildinfo_va"], 0x2050)
+
+
+# test_app_scope_consumers
+class GlobalStoreCore:
+    """A single x86-64 ``mov [rip+disp32], rax`` at VA 0x1000."""
+
+    def __init__(self):
+        displacement = 0x2000 - (0x1000 + 7)
+        self.code = b"\x48\x89\x05" + struct.pack("<i", displacement)
+
+    def va(self, address: int, length: int) -> bytes:
+        if 0x1000 <= address < 0x1000 + len(self.code):
+            offset = address - 0x1000
+            return self.code[offset:offset + length]
+        raise ValueError("unexpected Core read")
+
+    def loc(self, *, va: int, length: int, raw: bytes, kind: str) -> dict:
+        return {"va": va, "length": length, "kind": kind}
+
+
+class AppScopeConsumerTests(unittest.TestCase):
+    def test_subpackage_store_links_a_global_slot(self):
+        function = {"name": "example.org/agent/internal/c2.Beacon",
+                    "entry": 0x1000, "end": 0x1007,
+                    "category": "application", "code_range_stored": True}
+        slot = {"slot_va": 0x2000, "app_store_references": [],
+                "type_hints": []}
+        recovery = {"functions": [function],
+                    "modules": [{"text": 0x1000, "etext": 0x1010}]}
+        self.assertEqual(_app_store_references(GlobalStoreCore(), recovery, [slot]), 1)
+        self.assertEqual(slot["app_store_references"][0]["function"], function["name"])
+
+    def test_unknown_subpackage_is_not_promoted_to_app(self):
+        function = {"name": "example.org/agent/internal/c2.Beacon",
+                    "entry": 0x1000, "end": 0x1007,
+                    "category": "other_or_unknown", "code_range_stored": True}
+        slot = {"slot_va": 0x2000, "app_store_references": [],
+                "type_hints": []}
+        recovery = {"functions": [function],
+                    "modules": [{"text": 0x1000, "etext": 0x1010}]}
+        self.assertEqual(_app_store_references(GlobalStoreCore(), recovery, [slot]), 0)
+
+    def test_view_defaults_to_classified_app_functions_and_calls(self):
+        report = {"evidence_nodes": [
+            {"kind": "go_function", "values": {
+                "entry_va": 0x1000, "name": "example.org/agent/internal/c2.Beacon",
+                "category": "application", "category_basis": {
+                    "rule": "main_module", "module_path": "example.org/agent"}}},
+            {"kind": "go_function", "values": {
+                "entry_va": 0x2000, "name": "example.org/other.Send",
+                "category": "dependency"}},
+            {"kind": "static_direct_call", "values": {
+                "site_pc": 0x1002, "caller_entry_va": 0x1000,
+                "caller": "example.org/agent/internal/c2.Beacon",
+                "target": "example.org/other.Send"}},
+            {"kind": "static_direct_call", "values": {
+                "site_pc": 0x2002, "caller_entry_va": 0x2000,
+                "caller": "example.org/other.Send", "target": "runtime.newobject"}},
+        ]}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "evidence.json"
+            path.write_text(json.dumps(report), encoding="utf-8")
+            output = StringIO()
+            with redirect_stdout(output):
+                cmd_functions(SimpleNamespace(evidence=path, category="application",
+                                              grep=None, limit=20))
+            self.assertIn("c2.Beacon", output.getvalue())
+            self.assertNotIn("other.Send", output.getvalue())
+            output = StringIO()
+            with redirect_stdout(output):
+                cmd_calls(SimpleNamespace(evidence=path, caller=None,
+                                          target=None, limit=20))
+            self.assertIn("c2.Beacon", output.getvalue())
+            self.assertNotIn("0x2002", output.getvalue())
+
+
+# test_buildinfo_evidence
+class BuildinfoEvidenceTests(unittest.TestCase):
+    def test_two_builds_are_distinct_and_ambiguous_module_has_no_edge(self):
+        context = SimpleNamespace(identity={}, interval_ns=(1, 2))
+        recovery = {"build_info": [
+            {"address": 0x1000, "version": "go1.27.3",
+             "evidence": {"va": 0x1000},
+             "settings": {"values": {"GOAMD64": "v1"}},
+             "module_info": {"status": "ok", "main_module": {
+                 "path": "example.org/app-one"}, "evidence": {"va": 0x1020}}},
+            {"address": 0x2000, "version": "go1.27.3",
+             "evidence": {"va": 0x2000},
+             "settings": {"values": {"GOAMD64": "v3"}},
+             "module_info": {"status": "ok", "main_module": {
+                 "path": "example.org/app-two"}, "evidence": {"va": 0x2020}}},
+        ]}
+        rows, ids = buildinfo_nodes(context, recovery, {"settings": {}})
+        self.assertEqual([row["id"] for row in rows], ["build:1000", "build:2000"])
+        self.assertEqual(rows[1]["values"]["build_settings"]["GOAMD64"], "v3")
+        bound = {"address": 0x3000, "build_info_binding": {
+            "status": "resident_elf_bound", "buildinfo_va": 0x2000}}
+        self.assertEqual(bound_module_edge(bound, ids)["from"], "build:2000")
+        ambiguous = {"address": 0x4000, "build_info_binding": {
+            "status": "ambiguous", "buildinfo_va": None}}
+        self.assertIsNone(bound_module_edge(ambiguous, ids))
 
 
 if __name__ == "__main__":
