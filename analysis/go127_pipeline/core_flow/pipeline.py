@@ -34,6 +34,7 @@ from ..analyst_tools.ref_graph import build_reference_graph
 from ..analyst_tools.resources import extract_resources
 from .capture import index_process_links, open_capture
 from ..indexing.code_index import index_control_transfers, make_ghidra_bundle, render_app_disassembly
+from ..indexing.go_pseudocode import generate_go_pseudocode
 from ..indexing.carving import index_carved_formats
 from ..indexing.exec_regions import index_executable_origins
 from .evidence import assemble_report, os_thread_registers
@@ -563,6 +564,45 @@ def run_code(core_path: Path, manifest_path: Path, out_dir: Path,
     return result, exit_code
 
 
+def run_pseudocode(core_path: Path, manifest_path: Path, out: Path, *,
+                   function_name: str | None = None, entry: int | None = None,
+                   scan_mib: int = 512, max_function_kib: int = 1024,
+                   max_lines: int = 1200) -> dict:
+    """Sketch one Core-derived function without needing source or executable.
+
+    Selection by full ftab name may be ambiguous (for example duplicate
+    plugin symbols); callers must then select an entry address explicitly.
+    The function-specific CFG has its own budget, so the broad ``run`` CFG
+    limit cannot cause an investigator-selected function to disappear.
+    """
+    if (function_name is None) == (entry is None):
+        raise ValueError("choose exactly one of function_name or entry")
+    if scan_mib <= 0 or not 0 < max_function_kib <= 1024 or max_lines <= 0:
+        raise ValueError("pseudocode budgets must be positive; function limit <= 1024 KiB")
+    started = perf_counter()
+    context = open_capture(core_path, manifest_path)
+    with CoreImage(context.core_path) as core:
+        probe = ProfiledProbe(core, scan_budget=scan_mib << 20)
+        recovery = probe.run_code()
+        check_profile(probe, recovery)
+        matches = [row for row in recovery["functions"]
+                   if (row["name"] == function_name if function_name is not None
+                       else row["entry"] == entry)]
+        if not matches:
+            raise ValueError("selected function not found in validated Go ftab")
+        if len(matches) != 1:
+            entries = ", ".join(f"0x{row['entry']:x}" for row in matches[:8])
+            raise ValueError(f"ambiguous function name; use --entry ({entries})")
+        report = generate_go_pseudocode(core, recovery, matches[0],
+                                        max_function_bytes=max_function_kib << 10,
+                                        max_lines=max_lines)
+    report["core_sha256"] = context.core_sha256
+    report["manifest_sha256"] = context.manifest_sha256
+    report["elapsed_ms"] = round((perf_counter() - started) * 1000, 2)
+    _write(out, report)
+    return report
+
+
 # ---------------------------------------------------------------------------
 # 명령행
 # ---------------------------------------------------------------------------
@@ -640,6 +680,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--scan-mib", type=int, default=512)
 
+    p = sub.add_parser("pseudocode", help="선택 함수의 Core 기반 Go 유사 정적 코드 스케치")
+    _core_args(p)
+    selected = p.add_mutually_exclusive_group(required=True)
+    selected.add_argument("--function", help="검증된 Go 함수표의 전체 함수 이름")
+    selected.add_argument("--entry", type=lambda value: int(value, 0),
+                          help="함수 시작 가상주소 (예: 0x565f20)")
+    p.add_argument("--scan-mib", type=int, default=512)
+    p.add_argument("--max-function-kib", type=int, default=1024)
+    p.add_argument("--max-lines", type=int, default=1200)
+
     args = parser.parse_args(argv)
 
     if args.command == "run":
@@ -716,5 +766,15 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": result["status"], "summary": result.get("summary"),
                           "reason": result.get("reason")}, ensure_ascii=False))
         return exit_code
+    if args.command == "pseudocode":
+        report = run_pseudocode(args.core, args.manifest, args.out,
+                                function_name=args.function, entry=args.entry,
+                                scan_mib=args.scan_mib,
+                                max_function_kib=args.max_function_kib,
+                                max_lines=args.max_lines)
+        print(json.dumps({"status": report["status"], "function": report["function"]["name"],
+                          "summary": report["summary"], "elapsed_ms": report["elapsed_ms"],
+                          "out": str(args.out.resolve())}, ensure_ascii=False))
+        return 0 if report["status"] == "partial_static_pseudocode" else 2
     parser.error(f"unknown command {args.command}")
     return 2

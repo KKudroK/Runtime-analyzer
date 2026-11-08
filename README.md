@@ -16,6 +16,14 @@ py -3.10 analysis/go127_pipeline/analyst_tools/kkudrok_view.py summary out/evide
 py -3.10 analysis/go127_pipeline/analyst_tools/kkudrok_view.py functions out/evidence.json --category application
 ```
 
+검증된 함수표에서 함수를 하나 골라 Core 바이트만으로 Go 유사 정적 코드를 자동 생성할 수도 있다.
+
+```powershell
+py -3.10 $tool pseudocode --core $core --manifest $manifest --function main.main --out out/main.pseudocode.json
+```
+
+결과의 각 줄에는 명령 주소, Core 파일 오프셋, 확인 가능한 소스 줄과 미해결 상태가 붙는다. 생성물은 **원본 Go 소스가 아니라 정적 제어 흐름 스케치**다. 변수 이름, 인자와 반환값, 실제 분기 이력은 확인되지 않으면 그대로 미해결로 남긴다. 함수 이름이 중복되면 `--entry 0x주소`로 지정한다.
+
 수동 분석 또는 부분 실행 명령은 `py -3.10 $tool --help`로 볼 수 있다. 예를 들어 검증된 전역 슬롯과 **분석자가 지정한 타입 가설**로 구조체를 읽는다.
 
 ```powershell
