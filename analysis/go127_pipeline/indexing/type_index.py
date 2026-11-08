@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections import Counter
 import struct
+from ..profile import TYPE_BASE_SIZE as BASE_SIZE, TYPE_OFFSETS
 
 
 SOURCE = {
@@ -28,20 +29,6 @@ KIND_NAMES = (
     "func", "interface", "map", "ptr", "slice", "string", "struct",
     "unsafe.Pointer",
 )
-
-# `unsafe.Sizeof`를 Linux/amd64 LP64로 계산한 결과. 이 표는 Go 1.27.3
-# 프로파일 전용이다. 버전 변경 시 가장 가까운 표를 그대로 쓰지 않는다.
-BASE_SIZE = {
-    17: 72,  # ArrayType: Type(48) + Elem/Slice/Len(24)
-    18: 64,  # ChanType: Type(48) + Elem/Dir(16)
-    19: 56,  # FuncType: Type(48) + InCount/OutCount + padding
-    20: 80,  # InterfaceType: Type(48) + PkgPath(8) + Methods slice(24)
-    21: 136, # MapType: see go1.27.3 internal/abi/map.go
-    22: 56,  # PtrType
-    23: 56,  # SliceType
-    25: 80,  # StructType: Type(48) + PkgPath(8) + Fields slice(24)
-}
-
 
 class TypeIndexError(ValueError):
     """타입 경계/이름/구조 검증 실패. 결과를 억지로 계속 걷지 않는다."""
@@ -95,13 +82,15 @@ def _descriptor(core, base: int, end: int, type_end: int, address: int) -> dict:
     재귀 해독한 것은 아니다. 서로 맞는 크기로 다음 설명자에 도달하는지와
     이름 오프셋이 실제 읽히는지를 교차 검증한다.
     """
-    if address + 48 > end or not core.is_stored(address, 48):
+    header_bytes = TYPE_OFFSETS["header_bytes"]
+    if address + header_bytes > end or not core.is_stored(address, header_bytes):
         raise TypeIndexError("Type header unavailable")
-    head = core.va(address, 48)
-    size, ptrbytes = struct.unpack_from("<QQ", head, 0)
-    type_hash = struct.unpack_from("<I", head, 16)[0]
-    tflag, align, field_align, kind = struct.unpack_from("<BBBB", head, 20)
-    name_offset = struct.unpack_from("<i", head, 40)[0]
+    head = core.va(address, header_bytes)
+    size, ptrbytes = struct.unpack_from("<QQ", head, TYPE_OFFSETS["size"])
+    type_hash = struct.unpack_from("<I", head, TYPE_OFFSETS["hash"])[0]
+    tflag, align, field_align, kind = struct.unpack_from(
+        "<BBBB", head, TYPE_OFFSETS["tflag"])
+    name_offset = struct.unpack_from("<i", head, TYPE_OFFSETS["name_offset"])[0]
     if kind <= 0 or kind >= len(KIND_NAMES):
         raise TypeIndexError(f"invalid kind {kind} at 0x{address:x}")
     if ptrbytes > size or align not in (1, 2, 4, 8) or field_align not in (1, 2, 4, 8):
@@ -109,7 +98,7 @@ def _descriptor(core, base: int, end: int, type_end: int, address: int) -> dict:
     if tflag & ~0x3f:
         raise TypeIndexError("unknown TFlag bit in profiled Go version")
 
-    base_size = BASE_SIZE.get(kind, 48)
+    base_size = BASE_SIZE.get(kind, header_bytes)
     if address + base_size > end or not core.is_stored(address, base_size):
         raise TypeIndexError("kind-specific Type header unavailable")
     kind_head = core.va(address, base_size)
@@ -119,7 +108,8 @@ def _descriptor(core, base: int, end: int, type_end: int, address: int) -> dict:
         in_count, out_flags = struct.unpack_from("<HH", kind_head, 48)
         add_size = 8 * (in_count + (out_flags & 0x7fff))
     elif kind in (20, 25):  # Interface.Methods / Struct.Fields slice length.
-        member_count = struct.unpack_from("<Q", kind_head, 64)[0]
+        member_count = struct.unpack_from(
+            "<Q", kind_head, TYPE_OFFSETS["struct_fields_count"])[0]
         if member_count > 65535:
             raise TypeIndexError("implausible interface/struct member count")
         add_size = member_count * (8 if kind == 20 else 24)

@@ -54,9 +54,9 @@ def pending_decoders() -> dict:
             "requires": ["proven root-to-type binding for automatic pipeline",
                          "mspan allocation status for stronger claims"],
         },
-        "goroutine_arguments_and_locals": {
+        "named_locals_and_register_only_arguments": {
             "status": "not_implemented",
-            "requires": ["frame/stack maps", "Go ABI-aware value recovery"],
+            "requires": ["source-level name metadata or validated register ABI reconstruction"],
         },
         "return_to_next_call_value_flow": {
             "status": "not_implemented",
@@ -132,7 +132,9 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                     calls: list[dict], call_stats: dict, threads: list[dict],
                     ghidra_request: dict, flows: dict | None,
                     types: dict, strings: dict, global_roots: dict,
-                    goroutines: dict) -> dict:
+                    goroutines: dict, *, carved: dict | None = None,
+                    executable_origins: dict | None = None,
+                    extended: dict | None = None) -> dict:
     """색인된 근거만 출력한다. 미구현 경로는 `pending_decoders`로 남긴다."""
     rows, edges = [], []
     build_rows, build_ids = buildinfo_nodes(context, recovery, profile)
@@ -263,6 +265,19 @@ def assemble_report(core, context, recovery: dict, profile: dict,
             key: value for key, value in string.items() if key != "evidence"
         }, string["evidence"], structure="validated_header_candidate"))
 
+    for candidate in (carved or {}).get("rows", []):
+        rows.append(node(context, "carved_byte_format_candidate",
+                         f"carved:{candidate['kind']}:{candidate['va']:x}",
+                         {key: value for key, value in candidate.items()
+                          if key != "evidence"}, [candidate["evidence"]],
+                         structure="byte_pattern_only"))
+    for region in (executable_origins or {}).get("rows", []):
+        rows.append(node(context, "executable_mapping_region",
+                         f"exec_region:{region['start_va']:x}:{region['end_va']:x}",
+                         {key: value for key, value in region.items()
+                          if key != "locations"}, region["locations"],
+                         structure="Core_mapping_metadata_only"))
+
     # The full GC slot list is preserved in global_root_index.  Only slots
     # directly referenced by app STORE instructions become graph nodes; a
     # static STORE does not establish that the instruction executed.
@@ -304,6 +319,72 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                 execution="saved_goroutine_snapshot"))
             edges.append({"from": gid, "to": fid,
                           "relation": "saved_stack_frame"})
+
+    extension = extended or {}
+    execution = extension.get("execution_context", {})
+    for link in execution.get("thread_links", []):
+        if link.get("goid") is None or link.get("status") not in (
+                "user_g_current", "system_g0_with_curg"):
+            continue
+        edges.append({
+            "from": f"thread:{link['core_tid']}",
+            "to": f"goroutine:{link['goid']}",
+            "relation": ("register_g_matches_allgs" if link["status"] == "user_g_current"
+                         else "m_curg_pointer_while_thread_in_system_g0"),
+            "locations": link.get("locations", []),
+        })
+    for trace in execution.get("goroutine_traces", []):
+        gid = f"goroutine:{trace['goid']}"
+        for frame in trace.get("frames", []):
+            fid = f"pcsp_frame:{trace['goid']}:{frame['depth']}"
+            rows.append(node(context, "go_pcsp_frame", fid, {
+                key: value for key, value in frame.items() if key != "locations"
+            }, frame.get("locations", []),
+                structure="validated_pcsp_and_stored_return_pc",
+                execution="captured_stack_snapshot"))
+            edges.append({"from": gid, "to": fid,
+                          "relation": "pcsp_unwound_frame"})
+    for slot in extension.get("frame_storage", {}).get("pointer_slots", []):
+        sid = f"frame_slot:{slot['goid']}:{slot['frame_depth']}:{slot['slot_va']:x}"
+        rows.append(node(context, "go_gc_frame_pointer_slot", sid,
+                         {key: value for key, value in slot.items()
+                          if key != "locations"}, slot.get("locations", []),
+                         structure="validated_gc_stack_map_pointer_slot"))
+        edges.append({"from": f"pcsp_frame:{slot['goid']}:{slot['frame_depth']}",
+                      "to": sid, "relation": "frame_gc_pointer_slot"})
+    for component in extension.get("frame_storage", {}).get("argument_components", []):
+        if (component.get("status") != "captured_component" or
+                component.get("liveness") not in
+                ("live_spill_slot", "always_live_by_ArgLiveInfo")):
+            continue
+        aid = (f"arg_component:{component['goid']}:"
+               f"{component['frame_depth']}:{component['slot_va']:x}")
+        rows.append(node(context, "go_live_argument_stack_component", aid,
+                         {key: value for key, value in component.items()
+                          if key != "locations"}, component.get("locations", []),
+                         structure="ArgInfo_slot_and_ArgLiveInfo_validated",
+                         execution="captured_stack_snapshot"))
+        edges.append({"from": f"pcsp_frame:{component['goid']}:"
+                              f"{component['frame_depth']}",
+                      "to": aid, "relation": "live_argument_spill_component"})
+    emitted_channels = set()
+    for waiting in extension.get("wait_objects", {}).get("waits", []):
+        for sudog in waiting.get("sudogs", []):
+            channel = sudog.get("channel", {})
+            if channel.get("status") != "validated_wait_queue":
+                continue
+            cid = f"hchan:{channel['channel_va']:x}"
+            if cid not in emitted_channels:
+                rows.append(node(context, "go_channel_wait_snapshot", cid,
+                                 {key: value for key, value in channel.items()
+                                  if key not in ("location", "buffered_elements_sample")},
+                                 [sudog.get("location"), channel.get("location")],
+                                 structure="queue_backreference_validated",
+                                 execution="captured_wait_state"))
+                emitted_channels.add(cid)
+            edges.append({"from": f"goroutine:{waiting['goid']}", "to": cid,
+                          "relation": "validated_channel_wait_queue_member",
+                          "locations": [sudog.get("location"), channel.get("location")]})
 
     flow_status = "not_run"
     if flows is not None:
@@ -357,6 +438,18 @@ def assemble_report(core, context, recovery: dict, profile: dict,
             "type_and_global_ranges": "complete",
             "type_descriptors": types["status"],
             "string_headers": strings["status"],
+            "format_carving": (carved or {}).get("status", "not_run"),
+            "executable_origin_candidates":
+                (executable_origins or {}).get("status", "not_run"),
+            "instruction_line_mapping":
+                (extended or {}).get("line_table", {}).get("status", "not_run"),
+            "cfg": (extended or {}).get("cfg", {}).get("status", "not_run"),
+            "execution_context":
+                (extended or {}).get("execution_context", {}).get("status", "not_run"),
+            "wait_objects":
+                (extended or {}).get("wait_objects", {}).get("status", "not_run"),
+            "frame_storage":
+                (extended or {}).get("frame_storage", {}).get("status", "not_run"),
             "global_roots": global_roots["status"],
             "goroutine_frames": goroutines["status"],
             "ghidra_code_bundle": "ready" if all(
@@ -374,6 +467,17 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                     "string_header_candidates": strings["counts"]["header_candidates"],
                     "string_headers_writable_backing": strings["counts"]["writable_backing"],
                     "string_headers_read_only_backing": strings["counts"]["read_only_backing"],
+                    "carved_format_candidates": sum((carved or {}).get("counts", {}).values()),
+                    "unindexed_executable_regions":
+                        (executable_origins or {}).get("counts", {}).get("unindexed_executable_regions"),
+                    "cfg_blocks": (extended or {}).get("cfg", {}).get("counts", {}).get("blocks"),
+                    "pcsp_frames": (extended or {}).get("execution_context", {}).get("summary", {}).get("frames"),
+                    "gc_frame_pointer_slots":
+                        (extended or {}).get("frame_storage", {}).get("summary", {}).get("pointer_slots"),
+                    "argument_components":
+                        (extended or {}).get("frame_storage", {}).get("summary", {}).get("argument_components"),
+                    "live_argument_stack_components":
+                        (extended or {}).get("frame_storage", {}).get("summary", {}).get("live_argument_components"),
                     "gc_global_pointer_slots": global_roots.get("summary", {}).get("gc_pointer_slots"),
                     "app_global_slots": global_roots.get("summary", {}).get("slots_with_app_store"),
                     "goroutines": goroutines.get("count"),
@@ -392,6 +496,10 @@ def assemble_report(core, context, recovery: dict, profile: dict,
                                           for m in types["modules"]]},
         "string_header_index": {key: value for key, value in strings.items()
                                 if key != "rows"},
+        "format_carving_index": {key: value for key, value in (carved or {}).items()
+                                 if key != "rows"},
+        "executable_origin_index": executable_origins,
+        "extended_core_analysis": extended,
         "global_root_index": global_roots,
         "goroutine_index": goroutines,
         "pcode_flows": flows,
@@ -404,9 +512,11 @@ def assemble_report(core, context, recovery: dict, profile: dict,
             "Located type/global ranges are not decoded objects.",
             "OS-thread RIP is not a goroutine stack trace; saved goroutine frames have separate evidence.",
             "GC global pointer masks do not name variables or determine object types.",
-            "A saved goroutine frame does not recover its arguments, locals, or earlier execution.",
+            "Saved BP frames do not by themselves recover arguments or locals; ArgInfo reveals only validated live stack spill components, without source names or register-only values.",
             "P-code flow is static, and Go register ABI/aliasing need separate validation.",
             "A Go string-header candidate could also be a []byte slice prefix; object type and liveness are unknown.",
+            "Format carving is a byte-pattern candidate, not proof of use or maliciousness.",
+            "Unindexed/W+X/memfd executable regions require kernel correlation before origin claims.",
             "Instruction-embedded string literals may lack a stored pointer-length header.",
             "PodDump processes can have different capture times.",
             "LiME correlation needs kernel evidence, namespace/starttime and time-gap checks.",

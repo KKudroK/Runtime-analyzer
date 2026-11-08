@@ -22,16 +22,10 @@ import struct
 
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import X86_OP_MEM, X86_REG_RIP
+from ..profile import G, G_HEADER_BYTES, private_layout_eligible
 
 
-# Layout obtained from the cited source's field order and LP64 alignment,
-# then checked against actual Core values before any result is accepted.
-G = {
-    "stack_lo": 0, "stack_hi": 8,
-    "sched_sp": 56, "sched_pc": 64, "sched_g": 72, "sched_bp": 96,
-    "atomicstatus": 144, "goid": 152, "waitreason": 176,
-}
-G_HEADER_BYTES = 184
+# Offsets are centralized in profile.py; the Core fields are checked below.
 # 64비트 Go의 maxstacksize는 1e9이고 스택은 2배씩 커지므로 512 MiB를 넘지 않는다.
 G_STACK_MAX = 1 << 30
 DEAD_STATUSES = (6, 11)          # _Gdead, _Gdeadextra
@@ -265,8 +259,7 @@ def _frames(core, g: dict, starts: list[int], funcs: list[dict],
 def index_goroutines(core, recovery: dict, profile: dict, *,
                      max_frames: int = 64) -> dict:
     """Return validated allgs and parked goroutine frames, or fail closed."""
-    if profile.get("runtime_private_profile_id") != "go1.27.3-linux-amd64-lp64" or \
-            profile.get("runtime_private_layout_status") != "eligible_tested_baseline":
+    if not private_layout_eligible(profile, core):
         raise GoroutineIndexError(
             "goroutine offsets require the tested Go 1.27.3 build settings")
     if not 1 <= max_frames <= 256:

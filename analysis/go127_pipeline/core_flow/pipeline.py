@@ -4,7 +4,8 @@
     python analysis/go127_pipeline/core_flow/kkudrok_go.py globals    --core C --manifest M --out globals.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py goroutines --core C --manifest M --out goroutines.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py stack      --core C --manifest M --out stack.json
-    python analysis/go127_pipeline/core_flow/kkudrok_go.py objects    --core C --manifest M --root-slot 0x.. --pointer-type '*main.T' --out obj.json
+    python analysis/go127_pipeline/core_flow/kkudrok_go.py objects    --core C --manifest M --root-source global --root-slot 0x.. --pointer-type '*main.T' --out obj.json
+    python analysis/go127_pipeline/core_flow/kkudrok_go.py objects    --core C --manifest M --root-source frame --root-slot 0x.. --pointer-type '*runtime.hchan' --out obj.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py links      --manifest M --out links.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py aes-key    --core C --manifest M --key-hex HEX --out aes.json
     python analysis/go127_pipeline/core_flow/kkudrok_go.py code       --core C --manifest M --out-dir DIR
@@ -26,9 +27,18 @@ from kkudrok_runtime_reader.core import CoreImage
 
 from .. import SCHEMA
 from ..analyst_tools.aes_schedule import check_aes256_key_copies
+from ..analyst_tools.analysis_graph import join_analysis_graph
+from ..analyst_tools.artifacts import build_artifact_candidates
+from ..analyst_tools.containers import decode_containers_in_report
+from ..analyst_tools.ref_graph import build_reference_graph
+from ..analyst_tools.resources import extract_resources
 from .capture import index_process_links, open_capture
 from ..indexing.code_index import index_control_transfers, make_ghidra_bundle, render_app_disassembly
+from ..indexing.carving import index_carved_formats
+from ..indexing.origin import index_executable_origins
 from .evidence import assemble_report, os_thread_registers
+from .extended import analyze_extended_core
+from .receiver_extension import analyze_method_receiver_objects
 from ..ghidra_support.ghidra_pcode import attach_stopped_thread_registers, combine_flows, run_ghidra
 from ..indexing.global_roots import GlobalRootError, index_global_roots
 from ..indexing.goroutines import GoroutineIndexError, index_goroutines, index_parked_stack_slices
@@ -36,7 +46,10 @@ from .metadata import (Go127CodeProbe, ProfiledProbe, RejectedMetadata,
                        UnsupportedProfile, check_profile)
 from ..analyst_tools.objects import ObjectDecodeError, decode_struct, interpret_resources
 from ..indexing.string_index import index_go_string_headers
+from ..indexing.stack_maps import index_frame_storage
 from ..indexing.type_index import index_static_types
+from ..indexing.unwind import index_execution_context
+from ..profile import TYPE_OFFSETS
 
 
 # ---------------------------------------------------------------------------
@@ -46,6 +59,9 @@ from ..indexing.type_index import index_static_types
 def run(core_path: Path, manifest_path: Path, out: Path, *,
         scan_mib: int = 512, max_code_mib: int = 32,
         string_scan_mib: int = 512, max_string_bytes: int = 4096,
+        carve_mib: int = 128,
+        cfg_max_functions: int = 256, cfg_byte_mib: int = 8,
+        line_max_sites: int = 4000,
         ghidra_functions: int = 0,
         pcode_exports: list[Path] | None = None,
         ghidra_headless: Path | None = None,
@@ -61,9 +77,13 @@ def run(core_path: Path, manifest_path: Path, out: Path, *,
     7. P-code를 별도 실행했다면 정적 def-use 후보만 결합한다.
     8. 모든 주장에 Core 위치/수집 시간/검증 축을 붙여 JSON으로 쓴다.
 
-    전역의 타입 자동 귀속, 힙 할당 상태, 프레임 인자·지역값, LiME 대조는
-    아직 미구현이다. 미실행을 빈 결과나 검출 실패로 해석하지 않는다.
+    전역의 타입 자동 귀속, 힙 할당 상태, 이름 붙은 지역값, 레지스터에만
+    남은 인자, LiME 대조는 아직 미구현이다. 안전한 PC에서는 GC 스택 맵과
+    ArgInfo로 저장된 포인터 칸/인자 구성요소만 복원한다.
+    미실행을 빈 결과나 검출 실패로 해석하지 않는다.
     """
+    if min(cfg_max_functions, cfg_byte_mib, line_max_sites) <= 0:
+        raise ValueError("CFG and source-line budgets must be positive")
     started = time.perf_counter_ns()
     out = out.resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -95,10 +115,40 @@ def run(core_path: Path, manifest_path: Path, out: Path, *,
                 core, recovery["modules"],
                 scan_budget_bytes=string_scan_mib << 20,
                 max_string_bytes=max_string_bytes)
+            try:
+                carved = index_carved_formats(
+                    core, scan_budget_bytes=carve_mib << 20)
+            except (ValueError, KeyError, TypeError) as exc:
+                carved = {"status": "decoder_error", "reason": str(exc),
+                          "rows": [], "counts": {}}
+            try:
+                executable_origins = index_executable_origins(core, recovery)
+            except (ValueError, KeyError, TypeError) as exc:
+                executable_origins = {"status": "decoder_error", "reason": str(exc),
+                                      "rows": [], "counts": {}}
             calls, call_stats = index_control_transfers(
                 core, recovery["functions"], max_code_mib << 20,
                 prioritize_application=True)
             threads = os_thread_registers(core, recovery)
+            try:
+                extended = analyze_extended_core(
+                    core, recovery, profile, goroutines, calls,
+                    max_cfg_functions=cfg_max_functions,
+                    cfg_byte_budget=cfg_byte_mib << 20,
+                    max_line_sites=line_max_sites)
+            except (ValueError, KeyError, TypeError) as exc:
+                extended = {"status": "decoder_error", "reason": str(exc)}
+            extended["requested_budgets"] = {
+                "cfg_max_functions": cfg_max_functions,
+                "cfg_byte_mib": cfg_byte_mib,
+                "line_max_sites": line_max_sites,
+            }
+            try:
+                receiver_extension = analyze_method_receiver_objects(
+                    core, recovery, profile, types, goroutines, extended)
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                receiver_extension = {"status": "decoder_error",
+                                      "reason": f"{type(exc).__name__}: {exc}"}
             bundle = make_ghidra_bundle(
                 core, recovery["modules"], recovery["functions"],
                 out.parent / (out.stem + "_ghidra"), ghidra_functions)
@@ -135,7 +185,24 @@ def run(core_path: Path, manifest_path: Path, out: Path, *,
             report = assemble_report(
                 core, context, recovery, profile, calls, call_stats,
                 threads, bundle, flows, types, strings, global_roots,
-                goroutines)
+                goroutines, carved=carved,
+                executable_origins=executable_origins,
+                extended=extended)
+            report["method_receiver_extension"] = receiver_extension
+            report["stages"]["method_receiver_extension"] = receiver_extension["status"]
+            report["summary"]["typed_method_receiver_candidates"] = len(
+                (receiver_extension.get("method_receivers") or {}).get("receivers", ()))
+            # This bounded automatic path exists now, but it does not make
+            # arbitrary globals, local variables, or heap slots typed.
+            if receiver_extension["status"] in ("bounded_complete", "partial"):
+                report["pending_decoders"]["typed_objects_and_resources"] = {
+                    "status": "method_receiver_spill_scope_only",
+                    "implemented": "validated live method receiver spill to typed object and resource candidates",
+                    "requires": ["other root-to-type bindings",
+                                 "mspan allocation status for stronger claims"],
+                }
+                report["stages"]["typed_objects_and_resources"] = (
+                    "method_receiver_spill_scope_only")
             report["ghidra_run"] = ghidra_run
             report["core_bytes_read"] = core.bytes_read
             status_code = 0
@@ -246,8 +313,57 @@ def run_stack(core_path: Path, manifest_path: Path) -> dict:
             "goroutine_index_status": goroutines["status"], **result}
 
 
+def _select_manual_root(core, *, root_slot: int, root_source: str,
+                        global_roots: dict | None,
+                        frame_storage: dict) -> dict:
+    """Accept only a GC-identified root with its original Core slot bytes.
+
+    The analyst supplies a *type hypothesis*, never the pointer value.  For
+    a frame root, a named frame/GC-map result is required.  An arbitrary
+    stack word with a plausible pointer value is insufficient.
+    """
+    if root_source == "global":
+        rows = (global_roots or {}).get("slots", ())
+        matching = [s for s in rows if s.get("slot_va") == root_slot]
+        if len(matching) != 1:
+            raise ValueError(f"0x{root_slot:x} is not a validated GC global pointer slot")
+        return {**matching[0], "source": "gc_global_pointer_slot"}
+    if root_source != "frame":
+        raise ValueError(f"unknown root source: {root_source}")
+    if frame_storage.get("status") not in ("bounded_complete", "partial"):
+        raise ValueError("validated GC frame pointer map unavailable: " +
+                         str(frame_storage.get("reason", frame_storage.get("status"))))
+    matching = [s for s in frame_storage.get("pointer_slots", ())
+                if s.get("slot_va") == root_slot and
+                s.get("status") in ("pointer_bytes_observed", "nil_pointer")]
+    if len(matching) != 1:
+        raise ValueError(f"0x{root_slot:x} is not a unique captured GC frame pointer slot")
+    row = matching[0]
+    value = row["pointer_va"]
+    return {**row, "source": "gc_frame_pointer_slot",
+            "frame_id": f"pcsp:{row['goid']}:{row['frame_depth']}",
+            "pointer_value": value,
+            "pointer_status": ("nil" if value == 0 else
+                               "stored_target" if core.is_stored(value, 1) else
+                               "target_bytes_missing"),
+            "evidence": row.get("locations", [])}
+
+
+def _decode_manual_pointer(core, module: dict, elem_va: int,
+                           pointer_va: int, depth: int) -> tuple[dict, str]:
+    """Keep a rejected analyst type hypothesis as an explicit result."""
+    try:
+        obj = decode_struct(core, module, elem_va, pointer_va, depth=depth)
+    except ObjectDecodeError as exc:
+        obj = {"status": "unresolved", "object_va": pointer_va,
+               "reason": str(exc)}
+    return obj, ("typed_bytes_decoded" if obj.get("status") == "decoded_bytes"
+                 else "typed_object_unresolved")
+
+
 def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
-        pointer_type: str, root_kind: str = "pointer", max_items: int = 1024,
+        pointer_type: str, root_source: str = "global",
+        root_kind: str = "pointer", max_items: int = 1024,
         depth: int = 2) -> dict:
     start = perf_counter()
     context = open_capture(core_path, manifest_path)
@@ -255,12 +371,25 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
         probe = ProfiledProbe(core, scan_budget=512 << 20)
         recovery = probe.run_code()
         profile = check_profile(probe, recovery)
-        roots = index_global_roots(core, recovery, profile)
+        roots = (index_global_roots(core, recovery, profile)
+                 if root_source == "global" else None)
+        try:
+            object_goroutines = index_goroutines(core, recovery, profile)
+            object_execution = index_execution_context(
+                core, recovery, profile, object_goroutines)
+            object_frames = index_frame_storage(
+                core, recovery, profile, object_execution)
+        except (GoroutineIndexError, ValueError, KeyError, TypeError) as exc:
+            object_goroutines = {"status": "unconfirmed", "goroutines": []}
+            object_execution = {"status": "evidence_missing", "reason": str(exc)}
+            object_frames = {"status": "evidence_missing", "reason": str(exc),
+                             "pointer_slots": []}
+        if root_source == "frame" and root_kind != "pointer":
+            raise ValueError("a GC frame pointer slot holds one pointer, not a slice header")
+        slot = _select_manual_root(
+            core, root_slot=root_slot, root_source=root_source,
+            global_roots=roots, frame_storage=object_frames)
         types = index_static_types(core, recovery["modules"])
-        matching_roots = [s for s in roots["slots"] if s["slot_va"] == root_slot]
-        if len(matching_roots) != 1:
-            raise ValueError(f"0x{root_slot:x} is not a validated GC global pointer slot")
-        slot = matching_roots[0]
         found = [(module, typ) for module in types["modules"]
                  for typ in module["descriptors"]
                  if typ["name"] == pointer_type and typ["kind"] == "ptr"]
@@ -269,7 +398,8 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
         type_module_record, ptr_type = found[0]
         module = next(m for m in recovery["modules"]
                       if m["address"] == type_module_record["module_va"])
-        elem_va = struct.unpack("<Q", core.va(ptr_type["descriptor_va"] + 48, 8))[0]
+        elem_va = struct.unpack("<Q", core.va(
+            ptr_type["descriptor_va"] + TYPE_OFFSETS["element_type"], 8))[0]
         root_value = slot["pointer_value"]
         objects = []
         root_extra = None
@@ -278,9 +408,9 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
         elif slot["pointer_status"] != "stored_target":
             status = "evidence_missing"
         elif root_kind == "pointer":
-            objects.append(decode_struct(core, module, elem_va, root_value,
-                                         depth=depth))
-            status = "typed_bytes_decoded"
+            obj, status = _decode_manual_pointer(
+                core, module, elem_va, root_value, depth)
+            objects.append(obj)
         elif root_kind == "slice-of-pointer":
             if not core.is_stored(root_slot, 24):
                 raise ValueError("global slice header bytes missing")
@@ -308,14 +438,16 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
                     except ObjectDecodeError as exc:
                         objects.append({"status": "unresolved", "object_va": pointer,
                                         "reason": str(exc)})
-            status = "typed_bytes_decoded"
+            status = ("partial_typed_bytes_decoded" if any(
+                obj.get("status") == "unresolved" for obj in objects)
+                      else "typed_bytes_decoded")
         else:
             raise ValueError(f"unknown root kind: {root_kind}")
         resource_views = [
             {"object_va": obj.get("object_va"), "views": interpret_resources(core, obj)}
             for obj in objects if obj.get("status") == "decoded_bytes"
         ]
-        return {
+        report = {
             "schema": "kkudrok-go127-manual-type-hypothesis/1",
             "status": status,
             "input": {"core": str(context.core_path),
@@ -329,6 +461,7 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
                         "coverage": context.coverage()},
             "root": {key: value for key, value in slot.items()
                      if key != "type_hints"},
+            "root_source": slot["source"],
             "root_kind_hypothesis": root_kind,
             "pointer_type_hypothesis": pointer_type,
             "type_hypothesis_origin": "analyst_cli_argument_not_automatic_inference",
@@ -337,17 +470,50 @@ def run_objects(core_path: Path, manifest_path: Path, *, root_slot: int,
             "root_extra": root_extra,
             "objects": objects,
             "resource_views": resource_views,
-            "evidence_axes": {"global_slot": "GC_mask_and_Core_word_validated",
+            "evidence_axes": {"root_slot": (
+                                  "GC_stack_map_pcsp_frame_and_Core_word_validated"
+                                  if root_source == "frame" else
+                                  "GC_global_mask_and_Core_word_validated"),
                               "object_layout": "validated_if_object_status_decoded_bytes",
                               "allocation": "not_assessed",
                               "execution": "not_established"},
             "elapsed_ms": round((perf_counter() - start) * 1000, 3),
             "limits": [
-                "Pointer type is supplied by an analyst; allocator-to-global dataflow is unproven.",
+                "Pointer type is supplied by an analyst; GC root status does not infer its type.",
                 "Field layout and bytes do not prove the heap slot is allocated or reachable now.",
                 "A static STORE opcode does not prove this code path executed.",
             ],
         }
+        report["container_analysis"] = decode_containers_in_report(
+            core, recovery, profile, report)
+        report["execution_context"] = object_execution
+        report["frame_storage"] = object_frames
+        frame_slots = [
+            {**slot, "status": "validated_pointer_slot",
+             "frame_id": f"pcsp:{slot['goid']}:{slot['frame_depth']}"}
+            for slot in object_frames.get("pointer_slots", ())
+            if slot.get("status") == "pointer_bytes_observed"
+        ]
+        try:
+            static_calls, _ = index_control_transfers(
+                core, recovery["functions"], 32 << 20,
+                prioritize_application=True)
+            report["static_calls_status"] = "indexed_static_capabilities"
+        except (ValueError, KeyError, TypeError) as exc:
+            static_calls = []
+            report["static_calls_status"] = f"decoder_error: {exc}"
+        # These joins use only stored, descriptor-typed fields.  The analyst's
+        # root type remains a hypothesis; graph reachability is not GC
+        # liveness, execution, or kernel FD/PID corroboration.
+        graph = build_reference_graph(report, frame_slots=frame_slots)
+        report["reference_graph"] = graph
+        report["resource_analysis"] = extract_resources(report)
+        report["artifact_analysis"] = build_artifact_candidates(
+            report, reference_graph=graph, static_calls=static_calls)
+        report["linked_analysis_graph"] = join_analysis_graph(
+            graph, report["artifact_analysis"], object_goroutines, frame_slots)
+        report["elapsed_ms"] = round((perf_counter() - start) * 1000, 3)
+        return report
 
 
 def run_aes(core_path: Path, manifest_path: Path, key: bytes) -> dict:
@@ -365,7 +531,7 @@ def run_aes(core_path: Path, manifest_path: Path, key: bytes) -> dict:
 
 def run_code(core_path: Path, manifest_path: Path, out_dir: Path,
              scan_mib: int = 512) -> tuple[dict, int]:
-    """앱(`main.*`) 함수 코드를 .bin/.asm으로 꺼낸다 (이전 recover_code.py main)."""
+    """앱 출처로 분류된 함수 코드를 .bin/.asm으로 꺼낸다."""
     out_dir.mkdir(parents=True, exist_ok=True)
     with CoreImage(core_path) as core:
         probe = Go127CodeProbe(core, scan_budget=scan_mib << 20)
@@ -430,6 +596,14 @@ def main(argv: list[str] | None = None) -> int:
                    help="문자열 헤더 후보를 탐색할 최대 저장 Core 바이트(MiB)")
     p.add_argument("--max-string-bytes", type=int, default=4096,
                    help="문자열 헤더 후보의 최대 바이트 길이")
+    p.add_argument("--carve-mib", type=int, default=128,
+                   help="URL/IP:port/domain/PEM 바이트 후보 탐색 한도(MiB)")
+    p.add_argument("--cfg-max-functions", type=int, default=256,
+                   help="정적 CFG를 복원할 최대 함수 수")
+    p.add_argument("--cfg-byte-mib", type=int, default=8,
+                   help="정적 CFG 입력 코드 바이트 예산(MiB)")
+    p.add_argument("--line-max-sites", type=int, default=4000,
+                   help="파일/줄 위치를 찾아볼 최대 PC 수")
     p.add_argument("--ghidra-functions", type=int, default=0,
                    help="모듈당 Ghidra 대상 함수 수; 0이면 전체")
     p.add_argument("--pcode-export", type=Path, action="append", default=[],
@@ -443,8 +617,10 @@ def main(argv: list[str] | None = None) -> int:
                        ("stack", "대기 스택의 슬라이스 모양 후보만")):
         _core_args(sub.add_parser(name, help=text))
 
-    p = sub.add_parser("objects", help="분석자가 지정한 전역 뿌리와 타입 가설로 구조체 해독")
+    p = sub.add_parser("objects", help="검증된 전역/프레임 포인터 뿌리와 분석자 타입 가설로 구조체 해독")
     _core_args(p)
+    p.add_argument("--root-source", choices=("global", "frame"), default="global",
+                   help="--root-slot을 GC 전역 칸 또는 GC 프레임 포인터 칸에서 검증")
     p.add_argument("--root-slot", type=lambda s: int(s, 0), required=True)
     p.add_argument("--root-kind", choices=("pointer", "slice-of-pointer"), default="pointer")
     p.add_argument("--pointer-type", required=True)
@@ -469,6 +645,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         if (args.scan_mib <= 0 or args.max_code_mib <= 0 or
                 args.string_scan_mib <= 0 or args.max_string_bytes <= 0 or
+                args.carve_mib <= 0 or args.cfg_max_functions <= 0 or
+                args.cfg_byte_mib <= 0 or args.line_max_sites <= 0 or
                 args.ghidra_functions < 0 or args.ghidra_timeout_seconds <= 0):
             parser.error("budgets must be positive; Ghidra function limit may be zero")
         if args.ghidra_headless and args.pcode_export:
@@ -477,6 +655,10 @@ def main(argv: list[str] | None = None) -> int:
                      scan_mib=args.scan_mib, max_code_mib=args.max_code_mib,
                      string_scan_mib=args.string_scan_mib,
                      max_string_bytes=args.max_string_bytes,
+                     carve_mib=args.carve_mib,
+                     cfg_max_functions=args.cfg_max_functions,
+                     cfg_byte_mib=args.cfg_byte_mib,
+                     line_max_sites=args.line_max_sites,
                      ghidra_functions=args.ghidra_functions,
                      pcode_exports=args.pcode_export,
                      ghidra_headless=args.ghidra_headless,
@@ -505,8 +687,11 @@ def main(argv: list[str] | None = None) -> int:
                           "candidate_count": len(result["candidates"])}))
         return 0
     if args.command == "objects":
+        if args.root_source == "frame" and args.root_kind != "pointer":
+            parser.error("a frame GC pointer slot holds one pointer; use --root-kind pointer")
         result = run_objects(args.core, args.manifest, root_slot=args.root_slot,
-                             root_kind=args.root_kind, pointer_type=args.pointer_type,
+                             root_kind=args.root_kind, root_source=args.root_source,
+                             pointer_type=args.pointer_type,
                              depth=args.depth)
         _write(args.out, result)
         print(json.dumps({"status": result["status"], "objects": len(result["objects"]),

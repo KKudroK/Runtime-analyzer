@@ -26,6 +26,8 @@ import struct
 import time
 
 from .module_origin import bind_buildinfo_to_modules, classify_function, read_module_origin
+from ..profile import (FUNC_FIXED_BYTES, FUNC_OFFSETS, MODULEDATA_PREFIX,
+                       MODULEDATA_PREFIX_BYTES, PCHEADER_BYTES, PROFILE)
 
 
 class RejectedMetadata(ValueError):
@@ -208,7 +210,7 @@ class Go127CodeProbe(Probe):
         )
 
     def header(self, address):
-        raw = self.raw(address, 72)
+        raw = self.raw(address, PCHEADER_BYTES)
         require(raw[:6] == PC_MAGIC and raw[6] in (1, 2, 4) and raw[7] == 8,
                 "unsupported pcHeader magic, quantum, or pointer size")
         nfunc, nfiles, unused_text, names, cu, files, pctab, pcln = struct.unpack_from(
@@ -216,7 +218,7 @@ class Go127CodeProbe(Probe):
         require(unused_text == 0, "Go 1.27 pcHeader unused text field is not zero")
         require(0 < nfunc <= self.max_functions and 0 < nfiles <= 1_000_000,
                 "function or file count exceeds safety limit")
-        require(72 <= names <= cu <= files <= pctab <= pcln < (1 << 30),
+        require(PCHEADER_BYTES <= names <= cu <= files <= pctab <= pcln < (1 << 30),
                 "pcHeader table offsets are implausible")
         require(self.core.is_stored(address + pcln, nfunc * 8 + 4),
                 "function table is not fully stored")
@@ -226,30 +228,38 @@ class Go127CodeProbe(Probe):
             "funcname_base": address + names, "cu_base": address + cu,
             "file_base": address + files, "pctab_base": address + pctab,
             "pcln_base": address + pcln,
-            "evidence": self.evidence(address, 72, "Go127_pcHeader"),
+            "evidence": self.evidence(address, PCHEADER_BYTES, "Go127_pcHeader"),
         }
 
     def moduledata(self, address, header):
         """Validate only the 1.27 prefix required for function recovery."""
-        raw = self.raw(address, 200)
+        raw = self.raw(address, MODULEDATA_PREFIX_BYTES)
         word = lambda off: struct.unpack_from("<Q", raw, off)[0]
-        require(word(0) == header["address"], "moduledata.pcHeader does not match")
+        require(word(MODULEDATA_PREFIX["pc_header"]) == header["address"],
+                "moduledata.pcHeader does not match")
         for field, offset, width in (
-            ("funcname_base", 8, 1), ("cu_base", 32, 4),
-            ("file_base", 56, 1), ("pctab_base", 80, 1),
-            ("pcln_base", 104, 1),
+            ("funcname_base", MODULEDATA_PREFIX["funcname_slice"], 1),
+            ("cu_base", MODULEDATA_PREFIX["cu_slice"], 4),
+            ("file_base", MODULEDATA_PREFIX["file_slice"], 1),
+            ("pctab_base", MODULEDATA_PREFIX["pctab_slice"], 1),
+            ("pcln_base", MODULEDATA_PREFIX["pcln_slice"], 1),
         ):
             pointer, length, capacity = struct.unpack_from("<QQQ", raw, offset)
             require(pointer == header[field] and 0 < length <= capacity < (1 << 30),
                     f"moduledata {field} slice mismatch")
             require(self.core.is_stored(pointer, length * width),
                     f"moduledata {field} bytes are not stored")
-        ftab_pointer, ftab_length, ftab_capacity = struct.unpack_from("<QQQ", raw, 128)
+        ftab_pointer, ftab_length, ftab_capacity = struct.unpack_from(
+            "<QQQ", raw, MODULEDATA_PREFIX["ftab_slice"])
         require(ftab_pointer == header["pcln_base"] and
                 ftab_length == header["nfunc"] + 1 and
                 ftab_length <= ftab_capacity <= self.max_functions + 2,
                 "moduledata ftab slice mismatch")
-        minpc, maxpc, text, etext = (word(160), word(168), word(176), word(184))
+        minpc, maxpc, text, etext = (
+            word(MODULEDATA_PREFIX["minpc"]),
+            word(MODULEDATA_PREFIX["maxpc"]),
+            word(MODULEDATA_PREFIX["text"]),
+            word(MODULEDATA_PREFIX["etext"]))
         require(0 < text <= minpc < maxpc <= etext and
                 self.mapped_executable(text),
                 "moduledata executable range is invalid or not mapped")
@@ -264,7 +274,8 @@ class Go127CodeProbe(Probe):
             "text": text, "etext": etext, "minpc": minpc, "maxpc": maxpc,
             "ftab_pointer": ftab_pointer, "ftab_length": ftab_length,
             "validation": "pcHeader pointer, five table slices, ftab, and executable text",
-            "evidence": self.evidence(address, 200, "Go127_moduledata_prefix"),
+            "evidence": self.evidence(address, MODULEDATA_PREFIX_BYTES,
+                                      "Go127_moduledata_prefix"),
         }
 
     def functions(self, header, module):
@@ -278,7 +289,7 @@ class Go127CodeProbe(Probe):
                         func_offset >= (header["nfunc"] + 1) * 8,
                         "ftab entry or function offset invalid")
                 desc_va = header["pcln_base"] + func_offset
-                desc = self.raw(desc_va, 44)
+                desc = self.raw(desc_va, FUNC_FIXED_BYTES)
                 entry_again, name_offset = struct.unpack_from("<Ii", desc)
                 require(entry_again == entry and
                         0 <= name_offset < header["cu_base"] - header["funcname_base"],
@@ -293,7 +304,7 @@ class Go127CodeProbe(Probe):
                 require(module["minpc"] <= pc < module["maxpc"] and
                         end_pc <= module["etext"], "function PC outside module text")
                 pcsp, pcfile, pcln, npcdata, cuoff, startline = struct.unpack_from(
-                    "<IIIIIi", desc, 16)
+                    "<IIIIIi", desc, FUNC_OFFSETS["pcsp"])
                 row = {
                     "index": index, "name": name, "entry": pc, "end": end_pc,
                     "module_va": module["address"],
@@ -500,34 +511,6 @@ class Go127CodeProbe(Probe):
         }
 
 
-PROFILE = {
-    "id": "go1.27.0-1.27.3-metadata-linux-amd64-lp64-candidate",
-    "candidate_versions": ("go1.27.0", "go1.27.1", "go1.27.2", "go1.27.3"),
-    "core_tested_versions": ("go1.27.3",),
-    "runtime_private_profile_id": "go1.27.3-linux-amd64-lp64",
-    "tested_settings": {"GOOS": "linux", "GOARCH": "amd64",
-                        "GOAMD64": "v1", "CGO_ENABLED": "0"},
-    # pcHeader/moduledata declarations were checked in the four tagged
-    # runtime/symtab.go sources.  This does not establish equal compiled
-    # offsets for other build settings or equal private runtime structures.
-    # 이 앞 0..199 바이트는 기존 Go127CodeProbe.moduledata가 검증한다.
-    "tail_offsets": {
-        "data": 208, "edata": 216, "bss": 224, "ebss": 232,
-        "gcdata": 280, "gcbss": 288,
-        "types": 296, "typedesclen": 304, "etypes": 312,
-        "itaboffset": 320, "itabsize": 328,
-        "rodata": 336, "gofunc": 344, "epclntab": 352,
-    },
-    "source": [
-        "https://github.com/golang/go/blob/go1.27.0/src/runtime/symtab.go",
-        "https://github.com/golang/go/blob/go1.27.1/src/runtime/symtab.go",
-        "https://github.com/golang/go/blob/go1.27.2/src/runtime/symtab.go",
-        "https://github.com/golang/go/blob/go1.27.3/src/runtime/symtab.go",
-        "https://github.com/golang/go/blob/go1.27.3/src/cmd/link/internal/ld/data.go",
-    ],
-}
-
-
 class ProfiledProbe(Go127CodeProbe):
     """기존 함수 판독기를 재사용하면서 Go 1.27 타입 구간까지 검증한다."""
 
@@ -535,10 +518,11 @@ class ProfiledProbe(Go127CodeProbe):
         # 기존 구현이 pcHeader 포인터, 다섯 메타데이터 slice, ftab 길이,
         # text/minpc/maxpc를 확인한다. 검증이 실패하면 이 함수는 오지 않는다.
         module = super().moduledata(address, header)
-        tail = self.raw(address + 200, 160)
+        tail = self.raw(address + MODULEDATA_PREFIX_BYTES, 160)
 
         def word(offset: int) -> int:
-            return struct.unpack_from("<Q", tail, offset - 200)[0]
+            return struct.unpack_from("<Q", tail,
+                                      offset - MODULEDATA_PREFIX_BYTES)[0]
 
         value = {name: word(offset) for name, offset in PROFILE["tail_offsets"].items()}
         types, desc_len, etypes = value["types"], value["typedesclen"], value["etypes"]
@@ -566,7 +550,7 @@ class ProfiledProbe(Go127CodeProbe):
             "epclntab": value["epclntab"],
             "descriptor_bytes_fully_stored": self.core.is_stored(types, desc_len),
             "itab_bytes_fully_stored": self.core.is_stored(itab_begin, value["itabsize"]),
-            "evidence": self.evidence(address + 200, 160,
+            "evidence": self.evidence(address + MODULEDATA_PREFIX_BYTES, 160,
                                       "Go127_moduledata_layout_tail"),
         }
         module["validation"] += ", type/itab/data/bss bounds"

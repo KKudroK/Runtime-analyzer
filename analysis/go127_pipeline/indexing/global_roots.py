@@ -22,19 +22,15 @@ from capstone import CS_AC_WRITE, Cs, CS_ARCH_X86, CS_MODE_64
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG, X86_REG_RIP
 
 from .type_index import TypeIndexError, _descriptor
+from ..profile import GLOBAL_MASK_OFFSETS as MASK_OFFSETS, private_layout_eligible
 
 
 class GlobalRootError(ValueError):
     """A profiled global mask could not be validated; no roots are emitted."""
 
 
-# Go 1.27.3 linux/amd64 moduledata offsets after epclntab.  The four fields
-# are two runtime.bitvector values; each is {int32 n, 4-byte pad, *byte data}.
-# A new release or ABI must get its own profile and Core validation.
-MASK_OFFSETS = {
-    "data": (520, 528),
-    "bss": (536, 544),
-}
+# Offsets live in profile.py.  Mask contents are checked against the GC
+# program before any global pointer slot is accepted.
 
 
 def _read_gc_program(core, address: int, max_bits: int) -> tuple[int, bytes, bytes]:
@@ -329,12 +325,9 @@ def _app_store_references(core, recovery: dict, slots: list[dict]) -> int:
 
 def index_global_roots(core, recovery: dict, profile: dict) -> dict:
     """Return module masks and pointer slots after GC program cross-checks."""
-    if profile.get("runtime_private_profile_id") != "go1.27.3-linux-amd64-lp64" or \
-            profile.get("runtime_private_layout_status") != "eligible_tested_baseline":
+    if not private_layout_eligible(profile, core):
         raise GlobalRootError(
             "global-mask offsets require the tested Go 1.27.3 build settings")
-    if core.bits != 64 or core.endian != "<" or core.machine != 62:
-        raise GlobalRootError("ELF Core is not little-endian AMD64 LP64")
     masks, slots = [], []
     for module in recovery["modules"]:
         for region in ("data", "bss"):

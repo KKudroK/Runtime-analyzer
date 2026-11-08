@@ -17,6 +17,7 @@ from __future__ import annotations
 import struct
 
 from ..indexing.type_index import TypeIndexError, _descriptor, _uvarint
+from ..profile import TYPE_OFFSETS, private_layout_eligible
 
 
 class ObjectDecodeError(ValueError):
@@ -87,7 +88,8 @@ def _read_value(core, module: dict, typ: dict, address: int, *,
                                              kind="Go127_typed_pointer_field")}
         if kind == "ptr" and pointer and depth > 0 and (pointer, typ["descriptor_va"]) not in visited:
             try:
-                elem_va = struct.unpack("<Q", core.va(typ["descriptor_va"] + 48, 8))[0]
+                elem_va = struct.unpack("<Q", core.va(
+                    typ["descriptor_va"] + TYPE_OFFSETS["element_type"], 8))[0]
                 elem = _type(core, module, elem_va)
                 if elem["kind"] == "struct":
                     result["pointee"] = decode_struct(
@@ -106,7 +108,8 @@ def _read_value(core, module: dict, typ: dict, address: int, *,
                                              kind="Go127_slice_header")}
         if length > capacity or capacity > (1 << 32):
             return {**result, "status": "invalid", "reason": "slice len/cap invalid"}
-        elem_va = struct.unpack("<Q", core.va(typ["descriptor_va"] + 48, 8))[0]
+        elem_va = struct.unpack("<Q", core.va(
+            typ["descriptor_va"] + TYPE_OFFSETS["element_type"], 8))[0]
         try:
             elem = _type(core, module, elem_va)
             result["element_type"] = elem["name"]
@@ -223,7 +226,8 @@ def _read_value(core, module: dict, typ: dict, address: int, *,
         if (depth > 0 and concrete["kind"] == "ptr" and word1 and
                 (word1, concrete_va) not in visited):
             try:
-                elem_va = struct.unpack("<Q", core.va(concrete_va + 48, 8))[0]
+                elem_va = struct.unpack("<Q", core.va(
+                    concrete_va + TYPE_OFFSETS["element_type"], 8))[0]
                 elem = _type(core, module, elem_va)
                 if elem["kind"] == "struct":
                     result["pointee"] = decode_struct(
@@ -235,7 +239,7 @@ def _read_value(core, module: dict, typ: dict, address: int, *,
         return result
     if kind == "array" and 0 < size <= max_value_bytes:
         elem_va, _slice_va, length = struct.unpack(
-            "<3Q", core.va(typ["descriptor_va"] + 48, 24))
+            "<3Q", core.va(typ["descriptor_va"] + TYPE_OFFSETS["element_type"], 24))
         try:
             elem = _type(core, module, elem_va)
         except ObjectDecodeError:
@@ -281,15 +285,17 @@ def decode_struct(core, module: dict, type_va: int, object_va: int, *,
         raise ObjectDecodeError(f"{typ['name']} is {typ['kind']}, not struct")
     if typ["value_size"] > max_value_bytes or not core.is_stored(object_va, typ["value_size"]):
         raise ObjectDecodeError("object bytes unavailable or over limit")
-    ptr, count, capacity = struct.unpack("<3Q", core.va(type_va + 56, 24))
+    ptr, count, capacity = struct.unpack("<3Q", core.va(
+        type_va + TYPE_OFFSETS["struct_fields_slice"], 24))
+    field_bytes = TYPE_OFFSETS["struct_field_record_bytes"]
     if count != typ["member_count"] or count > capacity or count > 1024 or \
-            (count and (ptr % 8 or not core.is_stored(ptr, count * 24))):
+            (count and (ptr % 8 or not core.is_stored(ptr, count * field_bytes))):
         raise ObjectDecodeError("StructType.Fields slice invalid or missing")
     fields = []
     seen = set() if visited is None else visited
     for index in range(count):
-        field_va = ptr + index * 24
-        raw = core.va(field_va, 24)
+        field_va = ptr + index * field_bytes
+        raw = core.va(field_va, field_bytes)
         name_ptr, field_type_va, offset = struct.unpack("<3Q", raw)
         try:
             name, name_loc = _name_at(core, name_ptr)
@@ -458,3 +464,176 @@ def interpret_resources(core, obj: dict) -> list[dict]:
                                               meaning="bytes.Buffer readable range",
                                               kind="Go127_bytes_buffer_readable")})
     return results
+
+
+def _pointer_method_receiver(function: str) -> str | None:
+    """Return the exact static pointer-type name implied by a Go method frame.
+
+    For example, ``os.(*File).Read`` implies ``*os.File``.  This is compiler
+    metadata about the *function*, not a source variable name.  Method-value
+    wrappers and malformed names are deliberately left unresolved.
+    """
+    if not isinstance(function, str) or function.endswith("-fm"):
+        return None
+    marker = function.rfind(".(*")
+    if marker <= 0:
+        return None
+    close = function.find(").", marker + 3)
+    if close < 0 or close + 2 >= len(function):
+        return None
+    # The closure inside `(*T).Method.func1` has its own arguments.  Its
+    # ArgInfo offset zero is not necessarily the method's receiver.
+    method = function[close + 2:]
+    if "." in method or not method:
+        return None
+    package = function[:marker]
+    receiver = function[marker + 3:close]
+    if not package or not receiver or any(c in receiver for c in "() "):
+        return None
+    return f"*{package}.{receiver}"
+
+
+def decode_live_method_receivers(core, recovery: dict, profile: dict,
+                                 type_index: dict, frame_storage: dict, *,
+                                 max_receivers: int = 128,
+                                 depth: int = 2) -> dict:
+    """Decode pointer method receivers observed in live argument spill slots.
+
+    Five independent conditions must hold: a validated Go 1.27 private
+    profile, an unwound frame with ArgInfo offset zero, an ArgLiveInfo live
+    bit, a matching GC argument pointer-map slot, and an exact static pointer
+    descriptor in that frame's module.  The object fields are read from Core
+    bytes via its own StructType descriptor.  The result is a *candidate*
+    receiver value from a captured spill; it does not establish heap
+    allocation, a source variable name, resource activity, or call history.
+
+    An unavailable, nil, stale, or ambiguous candidate remains in
+    ``unresolved`` with a reason.  Limits bound both reading and JSON size.
+    """
+    if not 1 <= max_receivers <= 10_000 or not 0 <= depth <= 4:
+        raise ValueError("receiver decode limits out of range")
+    if not private_layout_eligible(profile, core):
+        return {"schema": "kkudrok-go127-method-receivers/1",
+                "status": "layout_unsupported", "receivers": [],
+                "unresolved": [], "reason": "validated Go 1.27.3 private layout required"}
+    if frame_storage.get("status") not in ("bounded_complete", "partial"):
+        return {"schema": "kkudrok-go127-method-receivers/1",
+                "status": "evidence_missing", "receivers": [],
+                "unresolved": [], "reason": "validated frame storage required"}
+    modules = {m["address"]: m for m in recovery.get("modules", ())
+               if isinstance(m.get("address"), int)}
+    descriptors: dict[tuple[int, str], list[dict]] = {}
+    for module in type_index.get("modules", ()):
+        module_va = module.get("module_va")
+        for row in module.get("descriptors", ()):
+            if row.get("kind") == "ptr":
+                descriptors.setdefault((module_va, row.get("name")), []).append(row)
+    gc_slots = {(row.get("goid"), row.get("frame_depth"), row.get("slot_va")):
+                row for row in frame_storage.get("pointer_slots", ())
+                if row.get("status") == "pointer_bytes_observed"
+                and row.get("kind") == "argument_pointer_slot"}
+    receivers, unresolved = [], []
+    seen: set[tuple[int, int, int]] = set()
+    budget_reached = False
+    for component in frame_storage.get("argument_components", ()):
+        if component.get("kind") != "input_argument_component" or \
+                component.get("offset_from_fp") != 0 or \
+                component.get("aggregate_depth") != 0:
+            continue
+        pointer_name = _pointer_method_receiver(component.get("function"))
+        if pointer_name is None:
+            continue
+        identity = (component.get("goid"), component.get("frame_depth"),
+                    component.get("slot_va"))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if len(receivers) + len(unresolved) >= max_receivers:
+            budget_reached = True
+            break
+        base = {"goid": component.get("goid"),
+                "frame_depth": component.get("frame_depth"),
+                "function": component.get("function"),
+                "function_entry": component.get("function_entry"),
+                "module_va": component.get("module_va"),
+                "receiver_pointer_type": pointer_name,
+                "slot_va": component.get("slot_va"),
+                "liveness": component.get("liveness"),
+                "locations": component.get("locations", [])}
+
+        def reject(reason: str) -> None:
+            unresolved.append({**base, "status": "unresolved", "reason": reason})
+
+        if component.get("size") != 8 or component.get("status") != "captured_component":
+            reject("receiver spill is not a captured 8-byte pointer")
+            continue
+        if component.get("liveness") not in ("live_spill_slot",
+                                              "always_live_by_ArgLiveInfo"):
+            reject("ArgLiveInfo does not validate this spill as live")
+            continue
+        raw_hex = component.get("value_hex")
+        try:
+            raw = bytes.fromhex(raw_hex)
+            if len(raw) != 8:
+                raise ValueError("wrong width")
+            pointer = struct.unpack("<Q", raw)[0]
+        except (TypeError, ValueError):
+            reject("captured receiver pointer bytes invalid")
+            continue
+        if pointer == 0:
+            reject("nil receiver pointer")
+            continue
+        gc_slot = gc_slots.get(identity)
+        if gc_slot is None or gc_slot.get("pointer_va") != pointer:
+            reject("GC argument pointer map does not corroborate spill pointer")
+            continue
+        module_va = component.get("module_va")
+        module = modules.get(module_va)
+        if module is None or "layout" not in module:
+            reject("frame module layout missing")
+            continue
+        matches = descriptors.get((module_va, pointer_name), [])
+        if len(matches) != 1:
+            reject("exact static pointer descriptor absent or ambiguous in frame module")
+            continue
+        pointer_type = matches[0]
+        try:
+            descriptor_va = pointer_type["descriptor_va"]
+            if not core.is_stored(descriptor_va + TYPE_OFFSETS["element_type"], 8):
+                raise ObjectDecodeError("pointer element descriptor bytes missing")
+            elem_va = struct.unpack("<Q", core.va(
+                descriptor_va + TYPE_OFFSETS["element_type"], 8))[0]
+            elem = _type(core, module, elem_va)
+            if elem["kind"] != "struct" or elem["name"] != pointer_name[1:]:
+                raise ObjectDecodeError("pointer element does not match method receiver struct")
+            obj = decode_struct(core, module, elem_va, pointer, depth=depth)
+        except (ObjectDecodeError, ValueError, KeyError, TypeError) as exc:
+            reject(f"receiver object layout or bytes unresolved: {exc}")
+            continue
+        receivers.append({**base, "status": "typed_receiver_spill_candidate",
+                          "receiver_object_va": pointer,
+                          "pointer_type_va": descriptor_va,
+                          "struct_type_va": elem_va,
+                          "receiver_type_origin":
+                              "compiler_method_symbol_plus_exact_in_core_pointer_descriptor",
+                          "object": obj,
+                          "locations": [*base["locations"],
+                                        *gc_slot.get("locations", []),
+                                        *pointer_type.get("evidence", [])],
+                          "evidence_axes": {
+                              "frame": "validated_pcsp_unwound_frame",
+                              "slot_liveness": component["liveness"],
+                              "pointer_slot": "ArgInfo_and_GC_argument_map_correlated",
+                              "layout": "in_core_abi_struct_descriptor",
+                              "allocation": "not_assessed",
+                              "resource_activity": "not_established"}})
+    return {"schema": "kkudrok-go127-method-receivers/1",
+            "status": "partial" if budget_reached or frame_storage["status"] == "partial"
+            else "bounded_complete",
+            "receivers": receivers, "unresolved": unresolved,
+            "counts": {"typed_receiver_candidates": len(receivers),
+                       "unresolved": len(unresolved)},
+            "budget_reached": budget_reached,
+            "limits": ["A live spill candidate is not a source variable name or call history.",
+                       "Typed bytes alone do not prove allocation or resource activity.",
+                       "Register-only values and non-pointer arguments remain unresolved."]}
